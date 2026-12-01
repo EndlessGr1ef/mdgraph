@@ -30,6 +30,8 @@ export interface SearchOptions {
   status?: string;
   type?: string;
   tag?: string;
+  /** Per-result graph summaries; on by default, set false to skip the edge lookup. */
+  includeGraph?: boolean;
 }
 
 export interface SearchResult {

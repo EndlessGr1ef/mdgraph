@@ -4,7 +4,7 @@ import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import Database from "better-sqlite3";
-import { getGraph, openDb, searchNotes, getNote, getStatus, markDeleted, CURRENT_SCHEMA_VERSION, withWriteRetry } from "../db.js";
+import { getGraph, openDb, searchNotes, getNote, getStatus, markDeleted, CURRENT_SCHEMA_VERSION, withWriteRetry, NOTE_BASENAME_EXPR } from "../db.js";
 import { syncVault, indexFile } from "../indexer.js";
 import { resolveDbPath, toRelativePath } from "../paths.js";
 import { updateNote, createNote } from "../mcp.js";
@@ -905,7 +905,7 @@ describe("mdgraph core behaviors", () => {
       writeNote(vaultDir, "other.md", "---\nid: other\ntitle: Other\n---\nOther note.");
       await syncVault(db.db, vaultDir);
 
-      const results = searchNotes(db.db, "Linked");
+      const results = searchNotes(db.db, "Linked", { includeGraph: true });
       expect(results).toHaveLength(1);
       expect(results[0].graph).toBeDefined();
       expect(results[0].graph!.outlinks).toBe(1);
@@ -919,15 +919,114 @@ describe("mdgraph core behaviors", () => {
     }
   });
 
+  it("search includes graph summaries by default and can opt out", async () => {
+    const { vaultDir, db, close } = createTempVault();
+    try {
+      writeNote(vaultDir, "linked.md", "---\nid: linked\ntitle: Linked\n---\nLinked body. [[other]]");
+      writeNote(vaultDir, "other.md", "---\nid: other\ntitle: Other\n---\nOther note.");
+      await syncVault(db.db, vaultDir);
+
+      const withGraph = searchNotes(db.db, "Linked");
+      expect(withGraph).toHaveLength(1);
+      expect(withGraph[0].graph!.outlinks).toBe(1);
+      expect(withGraph[0].id).toBe("linked");
+
+      const withoutGraph = searchNotes(db.db, "Linked", { includeGraph: false });
+      expect(withoutGraph[0].graph).toBeUndefined();
+    } finally {
+      close();
+    }
+  });
+
   it("search graph summary tracks broken links", async () => {
     const { vaultDir, db, close } = createTempVault();
     try {
       writeNote(vaultDir, "has-broken.md", "---\nid: has-broken\ntitle: Has Broken\n---\nBody. [[nowhere]]");
       await syncVault(db.db, vaultDir);
 
-      const results = searchNotes(db.db, "Has Broken");
+      const results = searchNotes(db.db, "Has Broken", { includeGraph: true });
       expect(results[0].graph!.broken).toBe(1);
       expect(results[0].graph!.outlinks_preview).toHaveLength(0);
+    } finally {
+      close();
+    }
+  });
+
+  // -----------------------------------------------------------------------
+  // Graph consistency: link resolution must survive note identity changes
+  // -----------------------------------------------------------------------
+  it("resolves bare stems at any depth without scanning the table", async () => {
+    const { vaultDir, db, close } = createTempVault();
+    try {
+      fs.mkdirSync(path.join(vaultDir, "deep", "nested"), { recursive: true });
+      writeNote(vaultDir, "deep/nested/target.md", "---\nid: deep-target\ntitle: Deep\n---\nDeep body.");
+      writeNote(vaultDir, "source.md", "---\nid: source\ntitle: Source\n---\nBody. [[target]]");
+      await syncVault(db.db, vaultDir);
+
+      // "target" names the basename, not the full path, so a seek must find it.
+      const graph = getNote(db.db, "deep-target")!.graph!;
+      expect(graph.backlinks.map((b) => b.resolvedId)).toEqual(["source"]);
+
+      const plan = db.db
+        .prepare(`EXPLAIN QUERY PLAN SELECT id FROM notes WHERE status != 'deleted' AND lower(${NOTE_BASENAME_EXPR}) IN (?, ?, ?)`)
+        .all("target.md", "target.html", "target.htm") as Array<{ detail: string }>;
+      expect(plan.map((row) => row.detail).join(" ")).toContain("idx_notes_basename");
+    } finally {
+      close();
+    }
+  });
+
+  it("records backlinks by resolved id, not by raw link text", async () => {
+    const { vaultDir, db, close } = createTempVault();
+    try {
+      writeNote(vaultDir, "source.md", "---\nid: source\ntitle: Source\n---\nBody. [[target]]");
+      writeNote(vaultDir, "target.md", "---\nid: target\ntitle: Target\n---\nTarget body.");
+      await syncVault(db.db, vaultDir);
+
+      const graph = getNote(db.db, "target")!.graph!;
+      expect(graph.backlinks.map((b) => b.resolvedId)).toEqual(["source"]);
+      expect(graph.totalBacklinks).toBe(1);
+    } finally {
+      close();
+    }
+  });
+
+  it("a frontmatter id change breaks links that addressed the old id", async () => {
+    const { vaultDir, db, close } = createTempVault();
+    try {
+      // The file name does not carry the id, so only the id can resolve the link.
+      writeNote(vaultDir, "source.md", "---\nid: source\ntitle: Source\n---\nBody. [[the-target]]");
+      writeNote(vaultDir, "20260101_x.md", "---\nid: the-target\ntitle: Target\n---\nTarget body.");
+      await syncVault(db.db, vaultDir);
+      expect(getNote(db.db, "the-target")!.graph!.totalBacklinks).toBe(1);
+
+      writeNote(vaultDir, "20260101_x.md", "---\nid: renamed-target\ntitle: Target\n---\nTarget body.");
+      await syncVault(db.db, vaultDir);
+
+      const renamed = getNote(db.db, "renamed-target");
+      expect(renamed).toBeDefined();
+      expect(renamed!.graph!.totalBacklinks).toBe(0);
+      const source = getNote(db.db, "source")!.graph!;
+      expect(source.totalBacklinks).toBe(0);
+      expect(source.brokenLinks).toEqual(["the-target"]);
+    } finally {
+      close();
+    }
+  });
+
+  it("deleting a note turns incoming links into broken links", async () => {
+    const { vaultDir, db, close } = createTempVault();
+    try {
+      writeNote(vaultDir, "source.md", "---\nid: source\ntitle: Source\n---\nBody. [[the-target]]");
+      writeNote(vaultDir, "20260101_x.md", "---\nid: the-target\ntitle: Target\n---\nTarget body.");
+      await syncVault(db.db, vaultDir);
+
+      fs.rmSync(path.join(vaultDir, "20260101_x.md"));
+      await syncVault(db.db, vaultDir);
+
+      const source = getNote(db.db, "source")!.graph!;
+      expect(source.totalBacklinks).toBe(0);
+      expect(source.brokenLinks).toEqual(["the-target"]);
     } finally {
       close();
     }
@@ -1351,7 +1450,7 @@ describe("mdgraph core behaviors", () => {
       }
       await syncVault(db.db, vaultDir);
 
-      const results = searchNotes(db.db, "Spoke");
+      const results = searchNotes(db.db, "Spoke", { includeGraph: true });
       expect(results).toHaveLength(1);
       expect(results[0].graph!.outlinks).toBe(10);
       expect(results[0].graph!.outlinks_preview).toHaveLength(3); // still compact

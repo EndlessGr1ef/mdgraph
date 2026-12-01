@@ -4,7 +4,7 @@ import fg from "fast-glob";
 import type { Database as DatabaseHandle } from "better-sqlite3";
 import { parseMarkdownNote } from "./parser.js";
 import { isHtmlPath, parseHtmlPage } from "./html.js";
-import { markDeleted, sha256, upsertNote } from "./db.js";
+import { markDeleted, resolveAllEdges, sha256, upsertNote } from "./db.js";
 import { toRelativePath } from "./paths.js";
 import { createIgnoreChecker, getIgnorePatterns } from "./ignore.js";
 
@@ -145,6 +145,8 @@ export async function syncChangedFiles(
     }
   }
 
+  if (db.open && (indexed > 0 || removed > 0)) resolveAllEdges(db);
+
   return { indexed, removed, errors };
 }
 
@@ -191,6 +193,11 @@ export async function syncVault(db: DatabaseHandle, vaultRoot: string): Promise<
       errors.push({ path: toRelativePath(vaultRoot, file), error: errorMessage(error) });
     }
   }
+
+  // One edge pass per batch keeps every "who links to me" query an index seek.
+  // A watcher flush can outlive its connection during teardown; there is then
+  // nothing left to reconcile, so skip instead of rejecting the sync.
+  if (db.open) resolveAllEdges(db);
 
   return { indexed, removed, errors };
 }

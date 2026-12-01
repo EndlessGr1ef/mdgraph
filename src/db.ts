@@ -20,7 +20,13 @@ import type {
   SearchResult,
 } from "./types.js";
 
-export const CURRENT_SCHEMA_VERSION = 3;
+export const CURRENT_SCHEMA_VERSION = 4;
+
+/**
+ * The file name of a vault-relative path: everything after the last "/".
+ * Indexed by idx_notes_basename so stem lookups are a seek, not a table scan.
+ */
+export const NOTE_BASENAME_EXPR = "substr(path, length(rtrim(path, replace(path, '/', ''))) + 1)";
 
 export interface MdGraphDb {
   db: DatabaseHandle;
@@ -130,7 +136,7 @@ function hasCurrentSchema(db: DatabaseHandle): boolean {
     ],
     tags: ["note_id", "tag"],
     aliases: ["note_id", "alias"],
-    links: ["source_note_id", "target"],
+    links: ["source_note_id", "target", "target_note_id", "target_status"],
   };
 
   for (const [table, columns] of Object.entries(requiredColumns)) {
@@ -200,6 +206,10 @@ function migrate(db: DatabaseHandle): void {
     CREATE TABLE IF NOT EXISTS links (
       source_note_id TEXT NOT NULL REFERENCES notes(id) ON DELETE CASCADE,
       target TEXT NOT NULL,
+      -- Resolved target, filled by resolveAllEdges: an index seek replaces a
+      -- full link scan for every "who links to me" query.
+      target_note_id TEXT,
+      target_status TEXT NOT NULL DEFAULT 'unresolved',
       PRIMARY KEY (source_note_id, target)
     );
 
@@ -217,6 +227,10 @@ function migrate(db: DatabaseHandle): void {
     CREATE INDEX IF NOT EXISTS idx_notes_type ON notes(type);
     CREATE INDEX IF NOT EXISTS idx_tags_tag ON tags(tag);
     CREATE INDEX IF NOT EXISTS idx_links_target ON links(target);
+    -- Stem lookups match by basename at any depth; a plain LIKE '%/x.md' cannot
+    -- use an index, so index the basename expression and let SQLite seek it.
+    CREATE INDEX IF NOT EXISTS idx_notes_basename ON notes(lower(${NOTE_BASENAME_EXPR}));
+    CREATE INDEX IF NOT EXISTS idx_links_target_note ON links(target_note_id);
 
     PRAGMA user_version = ${CURRENT_SCHEMA_VERSION};
   `);
@@ -408,7 +422,9 @@ export function searchNotes(db: DatabaseHandle, query: string, options: SearchOp
       ...row,
       tags: row.tags ? row.tags.split(",").filter(Boolean) : [],
       outline: safeParseHeadings(headings_json),
-      graph: getGraphSummary(db, row.id),
+      // On by default: backlinks are one index seek per row since resolveAllEdges
+      // keeps links.target_note_id current. Opt out with includeGraph: false.
+      ...(options.includeGraph === false ? {} : { graph: getGraphSummary(db, row.id) }),
     }));
 
   // The trigram tokenizer indexes CJK runs as single tokens, so 1-2 char
@@ -523,13 +539,21 @@ export function resolveLinkTarget(
   if (byPath.length > 1) return { status: "ambiguous", candidates: byPath };
 
   // 3. Stem match: an extensionless target may name a Markdown note or an HTML
-  // page, so both suffixes are tried before giving up.
+  // page, so both suffixes are tried before giving up. The basename index
+  // narrows candidates first; the LIKE then confirms the suffix exactly, which
+  // keeps the "%/stem" (any depth) rule identical to a plain table scan.
   const stems = [rawTarget + ".md", rawTarget + ".html", rawTarget + ".htm"];
   const byStem = db.prepare(
-    `SELECT id, path, title FROM notes WHERE status != 'deleted' AND (${stems
-      .map(() => "path = ? OR path LIKE ?")
-      .join(" OR ")})`,
-  ).all(...stems.flatMap((stem) => [stem, "%/" + stem])) as ResolveCandidate[];
+    `SELECT id, path, title FROM notes
+     WHERE status != 'deleted' AND (
+       path IN (?, ?, ?) OR (lower(${NOTE_BASENAME_EXPR}) IN (?, ?, ?)
+         AND (path LIKE ? OR path LIKE ? OR path LIKE ?))
+     )`,
+  ).all(
+    ...stems,
+    ...stems.map((stem) => path.posix.basename(stem).toLowerCase()),
+    ...stems.map((stem) => "%/" + stem),
+  ) as ResolveCandidate[];
   if (byStem.length === 1) return { status: "resolved", ...byStem[0] };
   if (byStem.length > 1) return { status: "ambiguous", candidates: byStem };
 
@@ -551,13 +575,43 @@ export function resolveLinkTarget(
 }
 
 /**
- * Unified backlink resolution: scans ALL active links, resolves each via
- * resolveLinkTarget, and collects backlinks (resolved.id === noteId) along
- * with ambiguous links that mention this note as a candidate.
+ * Resolve every stored link and record the outcome on the link row.
  *
- * This replaces the error-prone identifier pre-filter approach which could
- * miss relative Markdown links (e.g. ./b.md, ../b.md, b.md) whose raw target
- * doesn't match any note identifier.
+ * Backlink queries then become an index seek on target_note_id instead of a
+ * full scan that re-resolves each link. Runs once per write batch; the cost is
+ * paid at write time so every read is O(backlinks) instead of O(all links).
+ */
+export function resolveAllEdges(db: DatabaseHandle): void {
+  const rows = db.prepare(`
+    SELECT l.source_note_id, l.target, n.path AS source_path
+    FROM links l
+    JOIN notes n ON n.id = l.source_note_id
+  `).all() as Array<{ source_note_id: string; target: string; source_path: string }>;
+
+  const update = db.prepare(
+    "UPDATE links SET target_note_id = ?, target_status = ? WHERE source_note_id = ? AND target = ?",
+  );
+
+  const tx = db.transaction(() => {
+    for (const row of rows) {
+      const result = resolveLinkTarget(db, row.target, row.source_path);
+      if (result.status === "resolved") {
+        update.run(result.id, "resolved", row.source_note_id, row.target);
+      } else if (result.status === "ambiguous") {
+        update.run(null, "ambiguous", row.source_note_id, row.target);
+      } else {
+        update.run(null, "broken", row.source_note_id, row.target);
+      }
+    }
+  });
+
+  withWriteRetry(() => tx());
+}
+
+/**
+ * Backlinks for one note: an index seek on the resolved edge table. Ambiguous
+ * targets keep their candidate list live because they are rare (a handful per
+ * vault) and the stored row cannot carry every candidate.
  */
 function resolveBacklinks(
   db: DatabaseHandle,
@@ -567,63 +621,59 @@ function resolveBacklinks(
   const limit = options?.limit ?? 25;
 
   const linkRows = db.prepare(`
-    SELECT DISTINCT l.source_note_id, l.target, n.path AS source_path
+    SELECT l.source_note_id, l.target, n.path AS source_path, n.title AS source_title
     FROM links l
     JOIN notes n ON n.id = l.source_note_id
-    WHERE n.status != 'deleted'
+    WHERE l.target_note_id = ?
+      AND n.status != 'deleted'
       AND l.source_note_id != ?
     ORDER BY n.path
-  `).all(noteId) as {
+  `).all(noteId, noteId) as Array<{
     source_note_id: string;
     target: string;
     source_path: string;
-  }[];
+    source_title: string;
+  }>;
 
   const backlinks: ResolvedLinkTarget[] = [];
-  const ambiguousLinks: AmbiguousLink[] = [];
-  let totalBacklinks = 0;
-  let totalAmbiguous = 0;
   const seen = new Set<string>();
-
   for (const row of linkRows) {
+    // One backlink per source note, even when it links here more than once.
     if (seen.has(row.source_note_id)) continue;
-
-    const resolved = resolveLinkTarget(db, row.target, row.source_path);
-    if (resolved.status === "resolved" && resolved.id === noteId) {
-      totalBacklinks++;
-      seen.add(row.source_note_id);
-      if (backlinks.length < limit) {
-        backlinks.push({
-          rawTarget: row.target,
-          resolvedId: row.source_note_id,
-          resolvedPath: row.source_path,
-          resolvedTitle: "",
-        });
-      }
-    } else if (resolved.status === "ambiguous" && resolved.candidates.some((c) => c.id === noteId)) {
-      totalAmbiguous++;
-      if (ambiguousLinks.length < limit) {
-        ambiguousLinks.push({ rawTarget: row.target, candidates: resolved.candidates });
-      }
-    }
-    // broken → not a backlink, ignored
-  }
-
-  // Fill titles for backlink source notes
-  if (backlinks.length > 0) {
-    const ids = backlinks.map((r) => r.resolvedId!);
-    const ph = ids.map(() => "?").join(",");
-    const titleRows = db.prepare(`SELECT id, title FROM notes WHERE id IN (${ph})`).all(...ids) as {
-      id: string;
-      title: string;
-    }[];
-    const titleMap = new Map(titleRows.map((r) => [r.id, r.title]));
-    for (const r of backlinks) {
-      r.resolvedTitle = titleMap.get(r.resolvedId!) ?? r.resolvedTitle;
+    seen.add(row.source_note_id);
+    if (backlinks.length < limit) {
+      backlinks.push({
+        rawTarget: row.target,
+        resolvedId: row.source_note_id,
+        resolvedPath: row.source_path,
+        resolvedTitle: row.source_title,
+      });
     }
   }
 
-  return { backlinks, totalBacklinks, totalAmbiguous, ambiguousLinks };
+  // Ambiguous rows are rare; resolve just those to recover the candidates.
+  const ambRows = db.prepare(`
+    SELECT l.source_note_id, l.target, n.path AS source_path
+    FROM links l
+    JOIN notes n ON n.id = l.source_note_id
+    WHERE l.target_status = 'ambiguous'
+      AND n.status != 'deleted'
+      AND l.source_note_id != ?
+  `).all(noteId) as Array<{ source_note_id: string; target: string; source_path: string }>;
+
+  const ambiguousLinks: AmbiguousLink[] = [];
+  let totalAmbiguous = 0;
+  for (const row of ambRows) {
+    const result = resolveLinkTarget(db, row.target, row.source_path);
+    if (result.status !== "ambiguous") continue;
+    if (!result.candidates.some((candidate) => candidate.id === noteId)) continue;
+    totalAmbiguous++;
+    if (ambiguousLinks.length < limit) {
+      ambiguousLinks.push({ rawTarget: row.target, candidates: result.candidates });
+    }
+  }
+
+  return { backlinks, totalBacklinks: seen.size, totalAmbiguous, ambiguousLinks };
 }
 
 export function getBacklinks(

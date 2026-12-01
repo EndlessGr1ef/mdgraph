@@ -233,7 +233,7 @@ export function sliceBody(body: string, headings: MarkdownHeading[], cap: number
 }
 
 export function exploreNotes(db: DatabaseHandle, query: string, opts: ExploreOptions = {}): ExploreResult {
-  const results = searchNotes(db, query, { limit: 50 });
+  const results = searchNotes(db, query, { limit: 50, includeGraph: false });
   const maxNotes = Math.max(2, Math.min(opts.maxNotes ?? DEFAULT_MAX_NOTES, 5));
 
   const answerNotes: ExploreAnswerNote[] = [];

@@ -5,7 +5,7 @@ import type { Database as DatabaseHandle } from "better-sqlite3";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
-import { getGraph, getNote, getStatus, openDb, searchNotes } from "./db.js";
+import { getGraph, getNote, getStatus, openDb, resolveAllEdges, searchNotes } from "./db.js";
 import { exploreNotes, ServedNotesStore } from "./explore.js";
 import { ensureNoteFresh, indexFile, syncVault, type SyncResult } from "./indexer.js";
 import { MCP_INSTRUCTIONS } from "./instructions.js";
@@ -101,6 +101,7 @@ export async function updateNote(db: DatabaseHandle, vaultRoot: string, input: U
   const markdown = matter.stringify(input.content ?? parsed.content, frontmatter);
   await writeFileAtomic(targetPath, markdown);
   await indexFile(db, vaultRoot, targetPath);
+  resolveAllEdges(db);
 
   return { success: true, id: note.id, path: toRelativePath(vaultRoot, targetPath) };
 }
@@ -200,6 +201,7 @@ export async function createNote(
   });
   await fs.writeFile(targetPath, markdown, { encoding: "utf8", flag: "wx" });
   await indexFile(db, vaultRoot, targetPath);
+  resolveAllEdges(db);
   return { success: true, id, path: relPath, tags: finalTags, derived_tags: derivedTags };
 }
 
@@ -250,16 +252,19 @@ export async function startMcpServer(vault?: string): Promise<void> {
 
   server.tool(
     "mdgraph_search",
-    "Search indexed Markdown notes with SQLite FTS5 (matches title, path/filename, body, tags, and aliases). Each result includes a compact graph summary with link counts and preview.",
+    "Search indexed Markdown notes with SQLite FTS5 (matches title, path/filename, body, tags, and aliases). Each result carries a compact link summary (backlink and outlink counts plus previews); pass include_graph=false to omit it. Use mdgraph_get_note or mdgraph_get_graph when you need the full graph context.",
     {
       query: z.string().min(1),
       limit: z.number().int().min(1).max(50).default(10),
       status: z.string().optional(),
       type: z.string().optional(),
       tag: z.string().optional(),
+      include_graph: z.boolean().optional(),
     },
-    async ({ query, limit, status, type, tag }) => {
-      return jsonResult(searchNotes(store.db, query, { limit, status, type, tag }));
+    async ({ query, limit, status, type, tag, include_graph }) => {
+      return jsonResult(
+        searchNotes(store.db, query, { limit, status, type, tag, includeGraph: include_graph !== false }),
+      );
     },
   );
 

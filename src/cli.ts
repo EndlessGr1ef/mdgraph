@@ -72,6 +72,7 @@ program
   .option("--status <status>", "Filter by status")
   .option("--type <type>", "Filter by type")
   .option("--tag <tag>", "Filter by tag")
+  .option("--no-graph", "Omit the per-result graph summary")
   .action((query, options) => {
     const vaultRoot = resolveVaultRoot(program.opts().vault);
     const store = openDb(vaultRoot);
@@ -81,6 +82,7 @@ program
         status: options.status,
         type: options.type,
         tag: options.tag,
+        includeGraph: options.graph !== false,
       });
       console.log(JSON.stringify(results, null, 2));
     } finally {
