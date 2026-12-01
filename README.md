@@ -28,6 +28,30 @@ pnpm build
 
 Node.js `>=20` is required.
 
+### Wire it into an MCP client
+
+MDGraph is a stdio MCP server. Point the client at the built CLI and name the vault:
+
+```json
+{
+  "mcpServers": {
+    "mdgraph": {
+      "command": "node",
+      "args": [
+        "/absolute/path/to/mdgraph/dist/cli.js",
+        "--vault",
+        "/absolute/path/to/your-vault",
+        "mcp"
+      ]
+    }
+  }
+}
+```
+
+`--vault` is required here because the client does not start the server inside the vault. On startup the server runs one full sync, then watches the vault, so the first call already sees current content.
+
+Restart the client after upgrading MDGraph or changing `.mdgraphignore`; both are loaded at startup.
+
 ## CLI
 
 Run from a Markdown vault, or pass `--vault <path>`.
@@ -37,6 +61,7 @@ pnpm dev -- init
 pnpm dev -- sync
 pnpm dev -- status
 pnpm dev -- search "query" --limit 10 --tag project
+pnpm dev -- search "query" --no-graph        # skip the per-result graph summary
 pnpm dev -- get <note-id>
 pnpm dev -- watch
 pnpm dev -- mcp
@@ -58,7 +83,18 @@ The MCP server exposes:
 - `mdgraph_update_note`
 - `mdgraph_explore_notes`
 
-`mdgraph_search` returns metadata, a highlighted snippet, the note `outline` extracted from Markdown headings, and a compact graph summary with link counts and previews. `mdgraph_get_note` returns the full cached body, the same `outline`, and bounded 1-hop graph context: outlinks, backlinks, broken links, ambiguous links, and total counts.
+`mdgraph_search` returns metadata, a highlighted snippet, the note `outline` extracted from Markdown headings, and a compact graph summary with link counts and previews. The summary is on by default; pass `include_graph: false` to skip it (cheaper, smaller payload).
+
+Search parameters:
+
+| Parameter | Default | Meaning |
+| --- | --- | --- |
+| `query` | required | FTS5 query. Queries with a 1-2 character Han run fall back to LIKE substring search. |
+| `limit` | `10` | Max results, 1-50. |
+| `status` | active notes only | Filter by `notes.status`. |
+| `type` | — | Filter by `notes.type`. |
+| `tag` | — | Filter by an indexed tag. |
+| `include_graph` | `true` | Add a per-result graph summary. | `mdgraph_get_note` returns the full cached body, the same `outline`, and bounded 1-hop graph context: outlinks, backlinks, broken links, ambiguous links, and total counts.
 
 `mdgraph_get_graph` returns a configurable linked-note graph around a root note. It supports `depth`, `direction` (`out`, `back`, or `both`), and `maxNodes`.
 
@@ -84,6 +120,25 @@ Markdown is authoritative. SQLite is a cache.
 - The local index lives in `.mdgraph/mdgraph.db`.
 - If the SQLite schema is incompatible, MDGraph can discard and rebuild the index from Markdown.
 - Do not put irreplaceable user data only in SQLite unless a real migration path exists.
+
+Current schema version: **4**.
+
+Tables: `files`, `notes`, `tags`, `aliases`, `links`, `notes_fts` (FTS5, trigram tokenizer).
+
+`links` stores one row per extracted link:
+
+| Column | Meaning |
+| --- | --- |
+| `source_note_id` | Note that contains the link. |
+| `target` | Raw link text exactly as written (`[[x]]`, `../a.md`, `note-id`). |
+| `target_note_id` | Resolved note id, or `NULL` when broken or ambiguous. |
+| `target_status` | `resolved`, `ambiguous`, or `broken`. |
+
+`target_note_id` and `target_status` are derived. `resolveAllEdges` rewrites them once per write batch, which is what makes a backlink an index seek rather than a scan. Never treat them as authoritative between a write and the batch's edge pass.
+
+Link resolution order is id, path, stem (`x.md`/`x.html`/`x.htm` at any depth), title, then alias. Multiple matches are reported as `ambiguous` rather than guessed.
+
+Two indexes carry the read path: `idx_links_target_note` on `links(target_note_id)` for backlinks, and `idx_notes_basename` on a `notes.path` basename expression so stem lookups seek instead of scanning with `LIKE '%/x'`.
 
 ## Frontmatter example
 
@@ -136,8 +191,8 @@ pnpm build
 Core source files:
 
 - `src/cli.ts` — CLI commands
-- `src/db.ts` — SQLite schema, version checks, queries
-- `src/indexer.ts` — vault scan, per-file indexing, scoped sync with unchanged-file skipping
+- `src/db.ts` — SQLite schema, version checks, queries, link resolution (`resolveLinkTarget`), and the batch edge pass (`resolveAllEdges`)
+- `src/indexer.ts` — vault scan, per-file indexing, scoped sync with unchanged-file skipping; ends each sync batch with `resolveAllEdges`
 - `src/ignore.ts` — built-in and `.mdgraphignore` rules
 - `src/parser.ts` — Markdown/frontmatter/link parsing
 - `src/html.ts` — HTML page parsing (title, headings, links, visible body)

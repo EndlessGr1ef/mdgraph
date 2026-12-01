@@ -23,8 +23,8 @@ pnpm build
 ## Architecture map
 
 - `src/cli.ts` wires CLI commands to the core modules.
-- `src/db.ts` owns SQLite schema, schema version checks, upserts, search, and status queries.
-- `src/indexer.ts` scans Markdown files, indexes/removes individual files, and reconciles precise changed-path sets (`syncChangedFiles`), skipping unchanged files via (size, mtime) pre-filter with content-hash confirmation.
+- `src/db.ts` owns SQLite schema, schema version checks, upserts, search, and status queries. Link resolution runs through `resolveLinkTarget` (id, path, stem, title, alias). `resolveAllEdges` writes the resolved outcome onto each `links` row so backlink queries are an index seek on `target_note_id`; it runs once per write batch, never per query.
+- `src/indexer.ts` scans Markdown files, indexes/removes individual files, and reconciles precise changed-path sets (`syncChangedFiles`), skipping unchanged files via (size, mtime) pre-filter with content-hash confirmation. Both sync paths end with `resolveAllEdges` so a whole batch converges in one edge pass; the pass is skipped when the connection is already closed during teardown.
 - `src/parser.ts` parses frontmatter, body text, tags, aliases, dates, and links.
 - `src/html.ts` parses HTML pages (read-only `page` notes): `<title>`/first `<h1>` for the title, `<h1>`-`<h6>` for the outline, vault-local `<a href>` for links, and visible text only for the body (script/style/svg/nav/footer and `mermaid` diagram sources are dropped). `indexer.parseVaultFile` dispatches on extension.
 - `src/watcher.ts` batches vault change events with an adaptive debounce window and flushes precise paths to scoped sync; directory events and overflows fall back to a full sync.
@@ -39,6 +39,7 @@ pnpm build
 - Never allow writes outside the vault root.
 - Do not overwrite existing Markdown files unless the operation is explicitly an update of that note.
 - If a schema is incompatible, rebuilding the SQLite index is acceptable because Markdown can recreate it.
+- `links.target_note_id` / `target_status` are derived data. Never read them as authoritative: they are only correct after the batch's `resolveAllEdges` pass.
 
 ## Testing expectations
 
@@ -63,6 +64,10 @@ Important behaviors already covered:
 - Scoped sync rejects paths outside the vault root and paths matched by ignore rules.
 - An unmet full-scan demand survives an in-flight flush (scheduling decisions are pure functions under test).
 - `mdgraph_explore_notes` pointerizes only byte-identical already-served notes, re-serves edited ones, and its session store is bounded.
+- Backlinks are recorded by resolved id, not by raw link text.
+- Changing a note's frontmatter `id` breaks links that addressed the old id, and deleting a note turns its incoming links into broken links.
+- A bare stem resolves at any depth without a table scan (the basename expression index is used).
+- Search returns a graph summary by default and omits it for `includeGraph: false`.
 
 ## Git hygiene
 

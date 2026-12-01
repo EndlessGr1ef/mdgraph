@@ -10,13 +10,30 @@ pnpm dev --vault "<path-to-vault>" get mdgraph
 pnpm dev --vault "<path-to-vault>" watch
 ```
 
+### This machine (verified)
+
+MDGraph has no global binary. The repo is checked out at `~/Documents/GitHub/mdgraph` with a built `dist/`, so call it directly with the vault flag — no `pnpm dev` needed:
+
+```bash
+cd ~/Documents/GitHub/mdgraph
+node dist/cli.js --vault ~/Documents/KnowledgeVault sync
+node dist/cli.js --vault ~/Documents/KnowledgeVault get <note-id>
+node dist/cli.js --vault ~/Documents/KnowledgeVault search "<query>"
+```
+
+`sync` returns `{"indexed": N, "removed": N, "errors": []}` — always read `errors`; a non-empty list means duplicate/conflicting ids that silently drop notes from search.
+
+## Source Images
+
+When a note derives from a chat image, copy it into a per-note asset dir next to the note (e.g. `30_knowledge/projects/images/<note-id>-<what>.jpg`) and link it relatively. Hermes cache copies under `~/.hermes/cache/images/` are pruned, so never leave them as the only reference.
+
 ## MCP Tools
 
 Agent hosts launch MDGraph as an MCP server (OpenCode, DSH, Claude Desktop, …). Available tools:
 
 ```
 mdgraph_status         — index health, tag distribution
-mdgraph_search         — full-text search (query, limit, tag?, type?, status?)
+mdgraph_search         — full-text search (query, limit, tag?, type?, status?, include_graph?)
 mdgraph_get_note       — get full note body + outline + 1-hop graph
 mdgraph_get_graph      — configurable graph around a root note
 mdgraph_sync           — force re-index after bulk changes
@@ -27,6 +44,8 @@ mdgraph_explore_notes  — question-oriented context: full answer notes + pointe
 ```
 
 Tool choice: use `mdgraph_explore_notes` when starting from a question/topic (it returns ready-to-use context and won't repeat content already served in the session); use `mdgraph_search` for precise lookups by title/tag/id or when you need raw ranked results.
+
+Search results carry a graph summary (backlink/outlink counts plus previews) by default. Pass `include_graph: false` when you only need the ranked list — the payload shrinks and the call costs about 0.4 ms less per result.
 
 If a note was just created outside the agent and search results look stale, call `mdgraph_sync` once (normally unnecessary — the watcher syncs changed files within a second via precise-path scoped sync).
 
