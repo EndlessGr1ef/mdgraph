@@ -37,6 +37,8 @@ export interface UpdateNoteInput {
   status?: string;
   tags?: string[];
   aliases?: string[];
+  /** Canonical "kind:value" references; replaces the note's refs block. */
+  refs?: string[];
 }
 
 export interface CreateNoteInput {
@@ -46,6 +48,22 @@ export interface CreateNoteInput {
   type?: string;
   status?: string;
   tags?: string[];
+  /** Canonical "kind:value" references, written as a grouped refs block. */
+  refs?: string[];
+}
+
+/** "kind:value" list to the grouped mapping the indexer accepts. */
+function groupRefs(raw: string[]): Record<string, string[]> {
+  const grouped: Record<string, string[]> = {};
+  for (const entry of raw) {
+    const split = entry.indexOf(":");
+    if (split <= 0) continue;
+    const kind = entry.slice(0, split).trim().toLowerCase();
+    const value = entry.slice(split + 1).trim();
+    if (!kind || !value) continue;
+    (grouped[kind] ??= []).push(value);
+  }
+  return grouped;
 }
 
 async function writeFileAtomic(targetPath: string, content: string): Promise<void> {
@@ -97,6 +115,7 @@ export async function updateNote(db: DatabaseHandle, vaultRoot: string, input: U
   if (input.status !== undefined) frontmatter.status = input.status;
   if (input.tags !== undefined) frontmatter.tags = normalizeTags(input.tags);
   if (input.aliases !== undefined) frontmatter.aliases = input.aliases;
+  if (input.refs !== undefined) frontmatter.refs = groupRefs(input.refs);
 
   const markdown = matter.stringify(input.content ?? parsed.content, frontmatter);
   await writeFileAtomic(targetPath, markdown);
@@ -190,12 +209,14 @@ export async function createNote(
   const explicitTags = normalizeTags(input.tags ?? []);
   const derivedTags = explicitTags.length > 0 ? [] : deriveTags(db, relPath, input.title, input.content ?? "");
   const finalTags = explicitTags.length > 0 ? explicitTags : derivedTags;
+  const refs = groupRefs(input.refs ?? []);
   const markdown = matter.stringify(input.content ?? "", {
     id,
     title: input.title,
     type: input.type ?? "note",
     status: input.status ?? "active",
     tags: finalTags,
+    ...(Object.keys(refs).length > 0 ? { refs } : {}),
     created: now,
     updated: now,
   });
@@ -252,18 +273,19 @@ export async function startMcpServer(vault?: string): Promise<void> {
 
   server.tool(
     "mdgraph_search",
-    "Search indexed Markdown notes with SQLite FTS5 (matches title, path/filename, body, tags, and aliases). Each result carries a compact link summary (backlink and outlink counts plus previews); pass include_graph=false to omit it. Use mdgraph_get_note or mdgraph_get_graph when you need the full graph context.",
+    "Search indexed Markdown notes with SQLite FTS5 (matches title, path/filename, body, tags, and aliases). Each result carries a compact link summary (backlink and outlink counts plus previews); pass include_graph=false to omit it. Pass ref to filter by a canonical external id such as \"pr:mkt_ifd_common#520\", \"jira:TRAR-9986\" or \"cwe:798\"; with ref alone and an empty query it lists every note about that id.",
     {
-      query: z.string().min(1),
+      query: z.string(),
       limit: z.number().int().min(1).max(50).default(10),
       status: z.string().optional(),
       type: z.string().optional(),
       tag: z.string().optional(),
+      ref: z.string().optional(),
       include_graph: z.boolean().optional(),
     },
-    async ({ query, limit, status, type, tag, include_graph }) => {
+    async ({ query, limit, status, type, tag, ref, include_graph }) => {
       return jsonResult(
-        searchNotes(store.db, query, { limit, status, type, tag, includeGraph: include_graph !== false }),
+        searchNotes(store.db, query, { limit, status, type, tag, ref, includeGraph: include_graph !== false }),
       );
     },
   );
@@ -316,7 +338,7 @@ export async function startMcpServer(vault?: string): Promise<void> {
 
   server.tool(
     "mdgraph_create_note",
-    "Create a Markdown note under the vault and index it. If tags are omitted or empty, the server derives them deterministically from inline #tags, the note's folder, and the existing tag vocabulary; the final tags and derived tags are returned in the response.",
+    "Create a Markdown note under the vault and index it. If tags are omitted or empty, the server derives them deterministically from inline #tags, the note's folder, and the existing tag vocabulary; the final tags and derived tags are returned in the response. Pass refs as \"kind:value\" strings (kind ∈ jira|cwe|pr|branch|repo) to make the note findable by external id.",
     {
       path: z.string().min(1),
       title: z.string().min(1),
@@ -324,6 +346,7 @@ export async function startMcpServer(vault?: string): Promise<void> {
       type: z.string().default("note"),
       status: z.string().default("active"),
       tags: z.array(z.string()).default([]),
+      refs: z.array(z.string()).optional(),
     },
     async (input) => {
       return jsonResult(await createNote(store.db, vaultRoot, input));
@@ -341,6 +364,7 @@ export async function startMcpServer(vault?: string): Promise<void> {
       status: z.string().min(1).optional(),
       tags: z.array(z.string()).optional(),
       aliases: z.array(z.string()).optional(),
+      refs: z.array(z.string()).optional(),
     },
     async (input) => {
       return jsonResult(await updateNote(store.db, vaultRoot, input));

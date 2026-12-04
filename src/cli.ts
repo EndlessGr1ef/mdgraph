@@ -72,6 +72,7 @@ program
   .option("--status <status>", "Filter by status")
   .option("--type <type>", "Filter by type")
   .option("--tag <tag>", "Filter by tag")
+  .option("--ref <ref>", 'Filter by reference, "kind:value" (kind: jira|cwe|pr|branch|repo)')
   .option("--no-graph", "Omit the per-result graph summary")
   .action((query, options) => {
     const vaultRoot = resolveVaultRoot(program.opts().vault);
@@ -82,6 +83,7 @@ program
         status: options.status,
         type: options.type,
         tag: options.tag,
+        ref: options.ref,
         includeGraph: options.graph !== false,
       });
       console.log(JSON.stringify(results, null, 2));

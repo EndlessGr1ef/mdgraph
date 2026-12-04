@@ -1,6 +1,7 @@
 import path from "node:path";
 import matter from "gray-matter";
-import type { MarkdownHeading, ParsedNote } from "./types.js";
+import type { MarkdownHeading, NoteRef, ParsedNote, RefKind } from "./types.js";
+import { REF_KINDS } from "./types.js";
 import { extractInlineTags } from "./tags.js";
 
 const WIKI_LINK_RE = /\[\[([^\]|#]+)(?:#[^\]|]+)?(?:\|[^\]]+)?\]\]/g;
@@ -24,6 +25,168 @@ function asStringArray(value: unknown): string[] {
       .filter(Boolean);
   }
   return [];
+}
+
+const REF_KIND_SET = new Set<string>(REF_KINDS);
+
+function normJira(raw: string): string | null {
+  const match = /^([A-Za-z][A-Za-z0-9]{1,9})-(\d+)$/.exec(raw.trim());
+  if (!match) return null;
+  return `${match[1].toUpperCase()}-${Number(match[2])}`;
+}
+
+function normCwe(raw: string): string | null {
+  const match = /^(?:cwe[-_ ]?)?0*(\d+)$/i.exec(raw.trim());
+  return match ? String(Number(match[1])) : null;
+}
+
+function normRepo(raw: string): string | null {
+  const value = raw.trim().toLowerCase();
+  return /^[a-z0-9_.-]+$/.test(value) ? value : null;
+}
+
+/**
+ * PR numbers restart at 1 in every repository, so a bare "#520" names nothing.
+ * The repo comes from the value itself or from the note's single `repo` ref;
+ * with several repos and no prefix the ref is dropped instead of guessed.
+ */
+function normPr(raw: string, repoContext: string | null): string | null {
+  const text = raw.trim();
+  let repo: string | null = null;
+  let number: string | null = null;
+
+  // A Bitbucket URL carries both halves: /repos/<repo>/pull-requests/<n>.
+  const fromUrl = /\/repos\/([^/]+)\/pull-requests\/(\d+)/i.exec(text);
+  if (fromUrl) {
+    repo = normRepo(fromUrl[1]);
+    number = fromUrl[2];
+  } else {
+    const bareUrl = /\/pull-requests\/(\d+)/i.exec(text);
+    if (bareUrl) number = bareUrl[1];
+  }
+
+  if (number === null) {
+    let rest = text;
+    const qualified = /^([A-Za-z0-9_.-]+)\s*[#: ]\s*(.*)$/.exec(text);
+    if (qualified && !/^pr$/i.test(qualified[1])) {
+      repo = normRepo(qualified[1]);
+      rest = qualified[2];
+    }
+    const match = /^(?:pr\s*[-_#\s]*)?#?\s*(\d+)$/i.exec(rest.trim());
+    if (!match) return null;
+    number = match[1];
+  }
+  repo = repo ?? repoContext;
+  return repo ? `${repo}#${Number(number)}` : null;
+}
+
+function normBranch(raw: string, repoContext: string | null): string | null {
+  const text = raw.trim();
+  if (!text || /\s/.test(text)) return null;
+  // Git ref names cannot contain ":", so the first one always ends the repo.
+  const split = text.indexOf(":");
+  let repo: string | null = null;
+  let branch = text;
+  if (split > 0) {
+    repo = normRepo(text.slice(0, split));
+    branch = text.slice(split + 1);
+  }
+  if (!branch) return null;
+  repo = repo ?? repoContext;
+  return repo ? `${repo}:${branch}` : null;
+}
+
+/**
+ * Canonicalize one declared reference. Returns null when the value cannot be
+ * read confidently; the caller drops it and reports a warning.
+ */
+export function normalizeRef(kind: string, raw: string, repoContext: string | null = null): string | null {
+  switch (kind) {
+    case "jira":
+      return normJira(raw);
+    case "cwe":
+      return normCwe(raw);
+    case "pr":
+      return normPr(raw, repoContext);
+    case "branch":
+      return normBranch(raw, repoContext);
+    case "repo":
+      return normRepo(raw);
+    default:
+      return null;
+  }
+}
+
+/** Canonicalize a "kind:value" search filter; null when it is malformed. */
+export function parseRefQuery(raw: string): NoteRef | null {
+  const split = raw.indexOf(":");
+  if (split <= 0) return null;
+  const kind = raw.slice(0, split).trim().toLowerCase();
+  if (!REF_KIND_SET.has(kind)) return null;
+  const value = normalizeRef(kind, raw.slice(split + 1));
+  return value ? { kind: kind as RefKind, value } : null;
+}
+
+/** Flatten the two accepted `refs` shapes into "kind:value" strings. */
+function collectRefEntries(value: unknown): string[] {
+  if (typeof value === "string") return [value];
+  if (typeof value === "number") return [String(value)];
+  if (Array.isArray(value)) return value.flatMap(collectRefEntries);
+  if (value && typeof value === "object") {
+    const entries: string[] = [];
+    for (const [kind, item] of Object.entries(value as Record<string, unknown>)) {
+      for (const raw of collectRefEntries(item)) entries.push(`${kind}:${raw}`);
+    }
+    return entries;
+  }
+  return [];
+}
+
+function parseRefs(frontmatter: Record<string, unknown>): { refs: NoteRef[]; warnings: string[] } {
+  const declared = collectRefEntries(frontmatter.refs);
+  if (declared.length === 0) return { refs: [], warnings: [] };
+
+  const warnings: string[] = [];
+  const candidates: NoteRef[] = [];
+  for (const entry of declared) {
+    const split = entry.indexOf(":");
+    if (split <= 0) {
+      warnings.push(`refs: drop "${entry}" (expected "kind:value")`);
+      continue;
+    }
+    const kind = entry.slice(0, split).trim().toLowerCase();
+    if (!REF_KIND_SET.has(kind)) {
+      warnings.push(`refs: drop "${entry}" (unknown kind "${kind}")`);
+      continue;
+    }
+    candidates.push({ kind: kind as RefKind, value: entry.slice(split + 1) });
+  }
+
+  const repos = candidates
+    .filter((ref) => ref.kind === "repo")
+    .map((ref) => normRepo(ref.value))
+    .filter((value): value is string => value !== null);
+  const repoContext = repos.length === 1 ? repos[0] : null;
+
+  const seen = new Set<string>();
+  const refs: NoteRef[] = [];
+  for (const ref of candidates) {
+    const value = normalizeRef(ref.kind, ref.value, repoContext);
+    if (!value) {
+      const hint =
+        (ref.kind === "pr" || ref.kind === "branch") && repos.length > 1
+          ? " (several repo refs: prefix it as repo:value)"
+          : "";
+      warnings.push(`refs: drop ${ref.kind} "${ref.value}"${hint}`);
+      continue;
+    }
+    const key = `${ref.kind}:${value}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    refs.push({ kind: ref.kind, value });
+  }
+  refs.sort((a, b) => REF_KINDS.indexOf(a.kind) - REF_KINDS.indexOf(b.kind) || a.value.localeCompare(b.value));
+  return { refs, warnings };
 }
 
 function extractLinks(body: string): string[] {
@@ -118,6 +281,7 @@ export function parseMarkdownNote(relativePath: string, raw: string): ParsedNote
   const aliases = asStringArray(frontmatter.aliases);
   const created = asString(frontmatter.created, "") || null;
   const updated = asString(frontmatter.updated, "") || null;
+  const { refs, warnings: refWarnings } = parseRefs(frontmatter);
 
   return {
     id,
@@ -127,6 +291,8 @@ export function parseMarkdownNote(relativePath: string, raw: string): ParsedNote
     status,
     tags,
     aliases,
+    refs,
+    refWarnings,
     created,
     updated,
     frontmatter,

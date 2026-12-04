@@ -4,6 +4,7 @@ import crypto from "node:crypto";
 import Database from "better-sqlite3";
 import type { Database as DatabaseHandle } from "better-sqlite3";
 import { resolveDbPath, resolveStoreDir } from "./paths.js";
+import { parseRefQuery } from "./parser.js";
 import type {
   AmbiguousLink,
   GraphEdge,
@@ -20,7 +21,7 @@ import type {
   SearchResult,
 } from "./types.js";
 
-export const CURRENT_SCHEMA_VERSION = 4;
+export const CURRENT_SCHEMA_VERSION = 5;
 
 /**
  * The file name of a vault-relative path: everything after the last "/".
@@ -136,6 +137,7 @@ function hasCurrentSchema(db: DatabaseHandle): boolean {
     ],
     tags: ["note_id", "tag"],
     aliases: ["note_id", "alias"],
+    note_refs: ["note_id", "kind", "value"],
     links: ["source_note_id", "target", "target_note_id", "target_status"],
   };
 
@@ -203,6 +205,15 @@ function migrate(db: DatabaseHandle): void {
       PRIMARY KEY (note_id, alias)
     );
 
+    -- External identifiers (jira key, CWE, PR, branch, repo). Values are
+    -- canonical, so "which note is about PR X" is an index seek, never a scan.
+    CREATE TABLE IF NOT EXISTS note_refs (
+      note_id TEXT NOT NULL REFERENCES notes(id) ON DELETE CASCADE,
+      kind TEXT NOT NULL,
+      value TEXT NOT NULL,
+      PRIMARY KEY (note_id, kind, value)
+    );
+
     CREATE TABLE IF NOT EXISTS links (
       source_note_id TEXT NOT NULL REFERENCES notes(id) ON DELETE CASCADE,
       target TEXT NOT NULL,
@@ -226,6 +237,8 @@ function migrate(db: DatabaseHandle): void {
     CREATE INDEX IF NOT EXISTS idx_notes_status ON notes(status);
     CREATE INDEX IF NOT EXISTS idx_notes_type ON notes(type);
     CREATE INDEX IF NOT EXISTS idx_tags_tag ON tags(tag);
+    CREATE INDEX IF NOT EXISTS idx_refs_kind_value ON note_refs(kind, value);
+    CREATE INDEX IF NOT EXISTS idx_refs_note ON note_refs(note_id);
     CREATE INDEX IF NOT EXISTS idx_links_target ON links(target);
     -- Stem lookups match by basename at any depth; a plain LIKE '%/x.md' cannot
     -- use an index, so index the basename expression and let SQLite seek it.
@@ -306,15 +319,18 @@ export function upsertNote(db: DatabaseHandle, note: ParsedNote, fileStat: fs.St
 
     db.prepare("DELETE FROM tags WHERE note_id = ?").run(note.id);
     db.prepare("DELETE FROM aliases WHERE note_id = ?").run(note.id);
+    db.prepare("DELETE FROM note_refs WHERE note_id = ?").run(note.id);
     db.prepare("DELETE FROM links WHERE source_note_id = ?").run(note.id);
     db.prepare("DELETE FROM notes_fts WHERE note_id = ?").run(note.id);
 
     const insertTag = db.prepare("INSERT OR IGNORE INTO tags (note_id, tag) VALUES (?, ?)");
     const insertAlias = db.prepare("INSERT OR IGNORE INTO aliases (note_id, alias) VALUES (?, ?)");
+    const insertRef = db.prepare("INSERT OR IGNORE INTO note_refs (note_id, kind, value) VALUES (?, ?, ?)");
     const insertLink = db.prepare("INSERT OR IGNORE INTO links (source_note_id, target) VALUES (?, ?)");
 
     for (const tag of note.tags) insertTag.run(note.id, tag);
     for (const alias of note.aliases) insertAlias.run(note.id, alias);
+    for (const ref of note.refs) insertRef.run(note.id, ref.kind, ref.value);
     for (const link of note.links) insertLink.run(note.id, link);
 
     db.prepare(`
@@ -333,6 +349,7 @@ export function markDeleted(db: DatabaseHandle, relativePath: string): void {
       db.prepare("UPDATE notes SET status = 'deleted', indexed_at = CURRENT_TIMESTAMP WHERE id = ?").run(note.id);
       db.prepare("DELETE FROM tags WHERE note_id = ?").run(note.id);
       db.prepare("DELETE FROM aliases WHERE note_id = ?").run(note.id);
+      db.prepare("DELETE FROM note_refs WHERE note_id = ?").run(note.id);
       db.prepare("DELETE FROM links WHERE source_note_id = ?").run(note.id);
       db.prepare("DELETE FROM notes_fts WHERE note_id = ?").run(note.id);
     }
@@ -389,6 +406,7 @@ interface SearchRow {
   status: string;
   headings_json: string;
   tags: string;
+  refs: string;
   snippet: string;
   rank: number;
 }
@@ -415,17 +433,52 @@ export function searchNotes(db: DatabaseHandle, query: string, options: SearchOp
     filters.push("EXISTS (SELECT 1 FROM tags t WHERE t.note_id = n.id AND t.tag = ?)");
     params.push(options.tag);
   }
+  if (options.ref) {
+    const ref = parseRefQuery(options.ref);
+    if (!ref) {
+      throw new Error(
+        `Invalid ref filter "${options.ref}": expected "kind:value" with kind in jira|cwe|pr|branch|repo`,
+      );
+    }
+    // idx_refs_kind_value turns this into a seek instead of a full-text scan.
+    filters.push("EXISTS (SELECT 1 FROM note_refs r WHERE r.note_id = n.id AND r.kind = ? AND r.value = ?)");
+    params.push(ref.kind, ref.value);
+  }
   const baseFilters = filters.length > 0 ? ` AND ${filters.join(" AND ")}` : "";
 
   const toResults = (rows: SearchRow[]) =>
     rows.map(({ headings_json, ...row }) => ({
       ...row,
       tags: row.tags ? row.tags.split(",").filter(Boolean) : [],
+      refs: row.refs ? row.refs.split(",").filter(Boolean).sort() : [],
       outline: safeParseHeadings(headings_json),
       // On by default: backlinks are one index seek per row since resolveAllEdges
       // keeps links.target_note_id current. Opt out with includeGraph: false.
       ...(options.includeGraph === false ? {} : { graph: getGraphSummary(db, row.id) }),
     }));
+
+  // A ref filter with no query is a listing request: the caller wants every
+  // note about that PR/issue, not ranked text matches.
+  if (normalized === "" && options.ref) {
+    const rows = db.prepare(`
+      SELECT
+        n.id,
+        n.path,
+        n.title,
+        n.type,
+        n.status,
+        n.headings_json,
+        COALESCE((SELECT group_concat(t.tag, ',') FROM tags t WHERE t.note_id = n.id), '') AS tags,
+        COALESCE((SELECT group_concat(r.kind || ':' || r.value, ',') FROM note_refs r WHERE r.note_id = n.id), '') AS refs,
+        '' AS snippet,
+        0 AS rank
+      FROM notes n
+      WHERE 1 = 1${baseFilters}
+      ORDER BY n.title
+      LIMIT ?
+    `).all(...params, limit) as SearchRow[];
+    return toResults(rows);
+  }
 
   // The trigram tokenizer indexes CJK runs as single tokens, so 1-2 char
   // queries can never match. Route those queries through LIKE substring
@@ -449,7 +502,8 @@ export function searchNotes(db: DatabaseHandle, query: string, options: SearchOp
         n.status,
         n.headings_json,
         n.body,
-        COALESCE((SELECT group_concat(t.tag, ',') FROM tags t WHERE t.note_id = n.id), '') AS tags
+        COALESCE((SELECT group_concat(t.tag, ',') FROM tags t WHERE t.note_id = n.id), '') AS tags,
+        COALESCE((SELECT group_concat(r.kind || ':' || r.value, ',') FROM note_refs r WHERE r.note_id = n.id), '') AS refs
       FROM notes n
       WHERE ${tokenConditions}${baseFilters}
       ORDER BY (n.title LIKE ? ESCAPE '\\') DESC, (n.path LIKE ? ESCAPE '\\') DESC, length(n.body), n.title
@@ -470,6 +524,7 @@ export function searchNotes(db: DatabaseHandle, query: string, options: SearchOp
       n.status,
       n.headings_json,
       COALESCE((SELECT group_concat(t.tag, ',') FROM tags t WHERE t.note_id = n.id), '') AS tags,
+      COALESCE((SELECT group_concat(r.kind || ':' || r.value, ',') FROM note_refs r WHERE r.note_id = n.id), '') AS refs,
       snippet(notes_fts, 3, '[', ']', ' … ', 24) AS snippet,
       bm25(notes_fts, 10.0, 8.0, 1.0, 4.0, 6.0) AS rank
     FROM notes_fts
@@ -499,9 +554,17 @@ export function getNote(db: DatabaseHandle, id: string, options?: { graphLimit?:
   `).get(id) as NoteRow | undefined;
   if (!row) return undefined;
 
+  const refs = (
+    db.prepare("SELECT kind, value FROM note_refs WHERE note_id = ? ORDER BY kind, value").all(id) as Array<{
+      kind: string;
+      value: string;
+    }>
+  ).map((ref) => `${ref.kind}:${ref.value}`);
+
   const { frontmatter_json, headings_json, ...note } = row;
   return {
     ...note,
+    refs,
     frontmatter: JSON.parse(frontmatter_json) as Record<string, unknown>,
     outline: safeParseHeadings(headings_json),
     graph: getGraphContext(db, id, { limit: options?.graphLimit }),
@@ -512,21 +575,61 @@ export function getNote(db: DatabaseHandle, id: string, options?: { graphLimit?:
 // Graph query helpers
 // ---------------------------------------------------------------------------
 
+/**
+ * Resolve a raw link target to the vault-relative path it names.
+ *
+ * DB paths are always POSIX (vault-relative with /), so use path.posix.
+ * A leading "/" is vault-root-relative, which is how HTML pages are served.
+ */
+function normalizeLinkTarget(rawTarget: string, sourcePath?: string): string {
+  const hasFileExtension = /\.[a-z\d]{1,5}$/i.test(rawTarget);
+  if (rawTarget.startsWith("/")) {
+    return path.posix.normalize(rawTarget.slice(1));
+  }
+  if (sourcePath && (rawTarget.startsWith("./") || rawTarget.startsWith("../") || hasFileExtension)) {
+    return path.posix.normalize(path.posix.join(path.posix.dirname(sourcePath), rawTarget));
+  }
+  return rawTarget;
+}
+
+/** Suffixes a stem target may carry; resolution tries all three. */
+const NOTE_SUFFIXES = [".md", ".html", ".htm"] as const;
+
+/**
+ * Whether `note` can appear among the candidates a normalized target resolves
+ * to. This mirrors resolveLinkTarget's match rules as a cheap superset: a true
+ * answer only means the target is worth resolving, never that it resolved.
+ */
+function targetCouldMatchNote(
+  target: string,
+  note: { id: string; path: string; title: string; aliases: string[] },
+): boolean {
+  if (target === note.id || target === note.path || target === note.title) return true;
+  if (note.aliases.includes(target)) return true;
+
+  const noteBase = path.posix.basename(note.path).toLowerCase();
+  const notePathLower = note.path.toLowerCase();
+  const targetBase = path.posix.basename(target).toLowerCase();
+  for (const suffix of NOTE_SUFFIXES) {
+    const stem = target + suffix;
+    // Exact path first (the SQL "path IN (...)" branch is case-sensitive)...
+    if (note.path === stem) return true;
+    // ...then a stem match at any depth. resolveLinkTarget widens the basename
+    // with lower() and matches the path with LIKE, so this branch is
+    // case-insensitive: "troubleshooting.md" must reach "TROUBLESHOOTING.md".
+    if (noteBase === (targetBase + suffix).toLowerCase() && notePathLower.endsWith("/" + stem.toLowerCase())) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function resolveLinkTarget(
   db: DatabaseHandle,
   rawTarget: string,
   sourcePath?: string,
 ): { status: "resolved"; id: string; path: string; title: string } | { status: "ambiguous"; candidates: ResolveCandidate[] } | { status: "broken" } {
-  // Normalize relative file paths against the source note directory
-  // DB paths are always POSIX (vault-relative with /), so use path.posix
-  // A leading "/" is vault-root-relative, which is how HTML pages are served.
-  const hasFileExtension = /\.[a-z\d]{1,5}$/i.test(rawTarget);
-  if (rawTarget.startsWith("/")) {
-    rawTarget = path.posix.normalize(rawTarget.slice(1));
-  } else if (sourcePath && (rawTarget.startsWith("./") || rawTarget.startsWith("../") || hasFileExtension)) {
-    const dir = path.posix.dirname(sourcePath);
-    rawTarget = path.posix.normalize(path.posix.join(dir, rawTarget));
-  }
+  rawTarget = normalizeLinkTarget(rawTarget, sourcePath);
 
   // 1. Exact id match
   const byId = db.prepare("SELECT id, path, title FROM notes WHERE id = ? AND status != 'deleted'").all(rawTarget) as ResolveCandidate[];
@@ -542,7 +645,7 @@ export function resolveLinkTarget(
   // page, so both suffixes are tried before giving up. The basename index
   // narrows candidates first; the LIKE then confirms the suffix exactly, which
   // keeps the "%/stem" (any depth) rule identical to a plain table scan.
-  const stems = [rawTarget + ".md", rawTarget + ".html", rawTarget + ".htm"];
+  const stems = NOTE_SUFFIXES.map((suffix) => rawTarget + suffix);
   const byStem = db.prepare(
     `SELECT id, path, title FROM notes
      WHERE status != 'deleted' AND (
@@ -651,25 +754,46 @@ function resolveBacklinks(
     }
   }
 
-  // Ambiguous rows are rare; resolve just those to recover the candidates.
-  const ambRows = db.prepare(`
-    SELECT l.source_note_id, l.target, n.path AS source_path
-    FROM links l
-    JOIN notes n ON n.id = l.source_note_id
-    WHERE l.target_status = 'ambiguous'
-      AND n.status != 'deleted'
-      AND l.source_note_id != ?
-  `).all(noteId) as Array<{ source_note_id: string; target: string; source_path: string }>;
+  // Ambiguous rows cannot carry their candidate list, so they are re-resolved.
+  // Only rows whose target could name this note are worth resolving: without
+  // this filter every caller re-resolves the whole vault's ambiguous links,
+  // which used to dominate search and graph latency.
+  const note = db.prepare(`
+    SELECT n.id, n.path, n.title,
+           COALESCE((SELECT group_concat(a.alias, char(10)) FROM aliases a WHERE a.note_id = n.id), '') AS aliases
+    FROM notes n
+    WHERE n.id = ? AND n.status != 'deleted'
+  `).get(noteId) as { id: string; path: string; title: string; aliases: string } | undefined;
 
   const ambiguousLinks: AmbiguousLink[] = [];
   let totalAmbiguous = 0;
-  for (const row of ambRows) {
-    const result = resolveLinkTarget(db, row.target, row.source_path);
-    if (result.status !== "ambiguous") continue;
-    if (!result.candidates.some((candidate) => candidate.id === noteId)) continue;
-    totalAmbiguous++;
-    if (ambiguousLinks.length < limit) {
-      ambiguousLinks.push({ rawTarget: row.target, candidates: result.candidates });
+
+  if (note) {
+    const identity = {
+      id: note.id,
+      path: note.path,
+      title: note.title,
+      aliases: note.aliases ? note.aliases.split("\n").filter(Boolean) : [],
+    };
+
+    const ambRows = db.prepare(`
+      SELECT l.source_note_id, l.target, n.path AS source_path
+      FROM links l
+      JOIN notes n ON n.id = l.source_note_id
+      WHERE l.target_status = 'ambiguous'
+        AND n.status != 'deleted'
+        AND l.source_note_id != ?
+    `).all(noteId) as Array<{ source_note_id: string; target: string; source_path: string }>;
+
+    for (const row of ambRows) {
+      if (!targetCouldMatchNote(normalizeLinkTarget(row.target, row.source_path), identity)) continue;
+      const result = resolveLinkTarget(db, row.target, row.source_path);
+      if (result.status !== "ambiguous") continue;
+      if (!result.candidates.some((candidate) => candidate.id === noteId)) continue;
+      totalAmbiguous++;
+      if (ambiguousLinks.length < limit) {
+        ambiguousLinks.push({ rawTarget: row.target, candidates: result.candidates });
+      }
     }
   }
 
@@ -697,9 +821,22 @@ export function getGraphContext(
   const limit = options?.limit ?? 20;
 
   // -----------------------------------------------------------------------
-  // Resolve outlinks (source = current note)
+  // Outlinks (source = current note), read from the resolved edge table.
+  // A row whose target note is gone is treated as broken so a stale edge can
+  // never surface a deleted note.
   // -----------------------------------------------------------------------
-  const linkRows = db.prepare("SELECT target FROM links WHERE source_note_id = ?").all(id) as { target: string }[];
+  const linkRows = db.prepare(`
+    SELECT l.target, l.target_status, n.id AS resolved_id, n.path AS resolved_path, n.title AS resolved_title
+    FROM links l
+    LEFT JOIN notes n ON n.id = l.target_note_id AND n.status != 'deleted'
+    WHERE l.source_note_id = ?
+  `).all(id) as Array<{
+    target: string;
+    target_status: string;
+    resolved_id: string | null;
+    resolved_path: string | null;
+    resolved_title: string | null;
+  }>;
 
   const outlinks: ResolvedLinkTarget[] = [];
   const brokenLinks: string[] = [];
@@ -708,27 +845,30 @@ export function getGraphContext(
   let totalBroken = 0;
   let totalAmbiguous = 0;
 
-  for (const { target } of linkRows) {
-    const result = resolveLinkTarget(db, target, note.path);
-    if (result.status === "resolved") {
+  for (const row of linkRows) {
+    if (row.target_status === "resolved" && row.resolved_id) {
       totalOutlinks++;
       if (outlinks.length < limit) {
         outlinks.push({
-          rawTarget: target,
-          resolvedId: result.id,
-          resolvedPath: result.path,
-          resolvedTitle: result.title,
+          rawTarget: row.target,
+          resolvedId: row.resolved_id,
+          resolvedPath: row.resolved_path!,
+          resolvedTitle: row.resolved_title!,
         });
       }
-    } else if (result.status === "ambiguous") {
+    } else if (row.target_status === "ambiguous") {
       totalAmbiguous++;
       if (ambiguousLinks.length < limit) {
-        ambiguousLinks.push({ rawTarget: target, candidates: result.candidates });
+        // The stored row cannot carry the candidate list, so recover it here.
+        const result = resolveLinkTarget(db, row.target, note.path);
+        if (result.status === "ambiguous") {
+          ambiguousLinks.push({ rawTarget: row.target, candidates: result.candidates });
+        }
       }
     } else {
       totalBroken++;
       if (brokenLinks.length < limit) {
-        brokenLinks.push(target);
+        brokenLinks.push(row.target);
       }
     }
   }
@@ -762,26 +902,37 @@ export function getGraphSummary(
   id: string,
   options?: { backlinkLimit?: number },
 ): GraphSummary | undefined {
-  const note = db.prepare("SELECT id, path FROM notes WHERE id = ? AND status != 'deleted'").get(id) as
-    | { id: string; path: string }
+  const note = db.prepare("SELECT id FROM notes WHERE id = ? AND status != 'deleted'").get(id) as
+    | { id: string }
     | undefined;
   if (!note) return undefined;
 
-  const linkRows = db.prepare("SELECT target FROM links WHERE source_note_id = ?").all(id) as { target: string }[];
+  const linkRows = db.prepare(`
+    SELECT l.target, l.target_status, n.id AS resolved_id, n.title AS resolved_title
+    FROM links l
+    LEFT JOIN notes n ON n.id = l.target_note_id AND n.status != 'deleted'
+    WHERE l.source_note_id = ?
+  `).all(id) as Array<{
+    target: string;
+    target_status: string;
+    resolved_id: string | null;
+    resolved_title: string | null;
+  }>;
 
   let outlinksCount = 0;
   let brokenCount = 0;
   const outlinksPreview: { id: string; title: string }[] = [];
 
-  for (const { target } of linkRows) {
+  for (const row of linkRows) {
+    // Every link counts as an outlink, whatever it resolved to.
     outlinksCount++;
-    const result = resolveLinkTarget(db, target, note.path);
-    if (result.status === "resolved" && outlinksPreview.length < 3) {
-      outlinksPreview.push({ id: result.id, title: result.title });
-    } else if (result.status === "broken") {
+    if (row.target_status === "resolved" && row.resolved_id) {
+      if (outlinksPreview.length < 3) {
+        outlinksPreview.push({ id: row.resolved_id, title: row.resolved_title! });
+      }
+    } else if (row.target_status !== "ambiguous") {
       brokenCount++;
     }
-    // ambiguous links count as outlinks but don't appear in preview
   }
 
   const blResult = resolveBacklinks(db, id, { limit: options?.backlinkLimit ?? 25 });
@@ -827,28 +978,28 @@ export function getGraph(
     const current = queue[head++];
     if (current.currentDepth >= depth) continue;
 
-    // Follow outlinks (source → target)
+    // Follow outlinks (source → target) from the resolved edge table
     if (direction === "out" || direction === "both") {
-      const currentPath = nodes.get(current.id)?.path;
-      const linkRows = db.prepare("SELECT target FROM links WHERE source_note_id = ?").all(current.id) as {
-        target: string;
-      }[];
+      const linkRows = db.prepare(`
+        SELECT n.id, n.path, n.title
+        FROM links l
+        JOIN notes n ON n.id = l.target_note_id AND n.status != 'deleted'
+        WHERE l.source_note_id = ?
+      `).all(current.id) as GraphNode[];
 
-      for (const { target } of linkRows) {
+      for (const target of linkRows) {
         if (nodes.size >= maxNodes) break;
-        const result = resolveLinkTarget(db, target, currentPath);
-        if (result.status !== "resolved") continue;
 
-        const edgeKey = `${current.id}::${result.id}`;
+        const edgeKey = `${current.id}::${target.id}`;
         if (!edgeSet.has(edgeKey)) {
           edgeSet.add(edgeKey);
-          edges.push({ source: current.id, target: result.id });
+          edges.push({ source: current.id, target: target.id });
         }
 
-        if (!visited.has(result.id)) {
-          visited.add(result.id);
-          nodes.set(result.id, { id: result.id, path: result.path, title: result.title });
-          queue.push({ id: result.id, currentDepth: current.currentDepth + 1 });
+        if (!visited.has(target.id)) {
+          visited.add(target.id);
+          nodes.set(target.id, { id: target.id, path: target.path, title: target.title });
+          queue.push({ id: target.id, currentDepth: current.currentDepth + 1 });
         }
       }
     }
@@ -897,5 +1048,13 @@ export function getStatus(db: DatabaseHandle) {
     LIMIT 20
   `).all();
   const types = db.prepare("SELECT type, count(*) AS count FROM notes WHERE status != 'deleted' GROUP BY type ORDER BY count DESC, type").all();
-  return { total_notes: total.count, deleted_notes: deleted.count, top_tags: tags, types };
+  const refKinds = db.prepare(`
+    SELECT r.kind, count(*) AS count
+    FROM note_refs r
+    JOIN notes n ON n.id = r.note_id
+    WHERE n.status != 'deleted'
+    GROUP BY r.kind
+    ORDER BY count DESC, r.kind
+  `).all();
+  return { total_notes: total.count, deleted_notes: deleted.count, top_tags: tags, types, ref_kinds: refKinds };
 }

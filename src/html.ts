@@ -266,6 +266,9 @@ export function parseHtmlPage(relativePath: string, raw: string): ParsedNote {
     status: "active",
     tags: asTags(metaTags),
     aliases: [],
+    // HTML pages carry no frontmatter, so external refs are Markdown-only.
+    refs: [],
+    refWarnings: [],
     created: metaDate ?? null,
     updated: null,
     frontmatter: {

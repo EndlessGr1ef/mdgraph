@@ -23,9 +23,10 @@ pnpm build
 ## Architecture map
 
 - `src/cli.ts` wires CLI commands to the core modules.
-- `src/db.ts` owns SQLite schema, schema version checks, upserts, search, and status queries. Link resolution runs through `resolveLinkTarget` (id, path, stem, title, alias). `resolveAllEdges` writes the resolved outcome onto each `links` row so backlink queries are an index seek on `target_note_id`; it runs once per write batch, never per query.
+- `src/db.ts` owns SQLite schema, schema version checks, upserts, search, and status queries. Link resolution runs through `resolveLinkTarget` (id, path, stem, title, alias). `resolveAllEdges` writes the resolved outcome onto each `links` row so both backlink and outlink queries are an index seek on `target_note_id`; it runs once per write batch, never per query. Only ambiguous links still get resolved at read time, and `targetCouldMatchNote` first narrows those to targets that could name the requested note — without that guard every graph call re-resolves the whole vault's ambiguous links.
 - `src/indexer.ts` scans Markdown files, indexes/removes individual files, and reconciles precise changed-path sets (`syncChangedFiles`), skipping unchanged files via (size, mtime) pre-filter with content-hash confirmation. Both sync paths end with `resolveAllEdges` so a whole batch converges in one edge pass; the pass is skipped when the connection is already closed during teardown.
-- `src/parser.ts` parses frontmatter, body text, tags, aliases, dates, and links.
+- `src/parser.ts` parses frontmatter, body text, tags, aliases, dates, links, and canonical note refs (`refs:` → `note_refs`, see below).
+- `note_refs` holds external identifiers (`jira|cwe|pr|branch|repo`) as canonical `kind`/`value` pairs so "which note is about PR X" is an `idx_refs_kind_value` seek, not a full-text scan. Values are canonicalized on write (`#520` → `repo#520`); a bare PR or branch with no single `repo` ref in the same note is dropped with a warning rather than guessed.
 - `src/html.ts` parses HTML pages (read-only `page` notes): `<title>`/first `<h1>` for the title, `<h1>`-`<h6>` for the outline, vault-local `<a href>` for links, and visible text only for the body (script/style/svg/nav/footer and `mermaid` diagram sources are dropped). `indexer.parseVaultFile` dispatches on extension.
 - `src/watcher.ts` batches vault change events with an adaptive debounce window and flushes precise paths to scoped sync; directory events and overflows fall back to a full sync.
 - `src/explore.ts` builds question-oriented exploration results with session-level dedup and pointer output.
@@ -68,6 +69,10 @@ Important behaviors already covered:
 - Changing a note's frontmatter `id` breaks links that addressed the old id, and deleting a note turns its incoming links into broken links.
 - A bare stem resolves at any depth without a table scan (the basename expression index is used).
 - Search returns a graph summary by default and omits it for `includeGraph: false`.
+- An ambiguous link is attributed to every candidate it names and to no unrelated note, including when the stem only matches case-insensitively (`troubleshooting` → `TROUBLESHOOTING.md`).
+- Outlinks are read from the resolved edge table and match a fresh resolution; an edge whose target note is gone is reported as broken rather than surfaced.
+- A `refs` filter is an exact `(kind, value)` match; with an empty query it lists every note about that id. A malformed or unknown kind is an error, never a silent empty result.
+- Refs are replaced on reindex, not accumulated, so removing a ref from frontmatter removes it from search.
 
 ## Git hygiene
 

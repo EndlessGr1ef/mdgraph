@@ -4,7 +4,7 @@ import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import Database from "better-sqlite3";
-import { getGraph, openDb, searchNotes, getNote, getStatus, markDeleted, CURRENT_SCHEMA_VERSION, withWriteRetry, NOTE_BASENAME_EXPR } from "../db.js";
+import { getGraph, getGraphSummary, openDb, searchNotes, getNote, getStatus, markDeleted, CURRENT_SCHEMA_VERSION, withWriteRetry, NOTE_BASENAME_EXPR } from "../db.js";
 import { syncVault, indexFile } from "../indexer.js";
 import { resolveDbPath, toRelativePath } from "../paths.js";
 import { updateNote, createNote } from "../mcp.js";
@@ -1161,6 +1161,94 @@ describe("mdgraph core behaviors", () => {
       expect(graph.backlinks).toHaveLength(1);
       expect(graph.backlinks[0]).toMatchObject({ rawTarget: "target-by-id", resolvedId: "source" });
       expect(graph.totalBacklinks).toBe(1);
+    } finally {
+      close();
+    }
+  });
+
+  it("attributes an ambiguous link to each of its candidates but to no other note", async () => {
+    const { vaultDir, db, close } = createTempVault();
+    try {
+      writeNote(vaultDir, "a.md", "---\nid: a\ntitle: Shared\n---\nNote A.");
+      writeNote(vaultDir, "b.md", "---\nid: b\ntitle: Shared\n---\nNote B.");
+      writeNote(vaultDir, "src.md", "---\nid: src\n---\nLook at [[Shared]].");
+      writeNote(vaultDir, "other.md", "---\nid: other\ntitle: Unrelated\n---\nNothing here.");
+      await syncVault(db.db, vaultDir);
+
+      // Both candidates keep the ambiguous link; an unrelated note must not.
+      for (const id of ["a", "b"]) {
+        const graph = getNote(db.db, id)!.graph!;
+        expect(graph.totalAmbiguous).toBe(1);
+        expect(graph.ambiguousLinks.map((link) => link.rawTarget)).toEqual(["Shared"]);
+      }
+      expect(getNote(db.db, "other")!.graph!.totalAmbiguous).toBe(0);
+    } finally {
+      close();
+    }
+  });
+
+  it("reads outlinks from the edge table and matches a fresh resolution", async () => {
+    const { vaultDir, db, close } = createTempVault();
+    try {
+      writeNote(vaultDir, "hub.md", "---\nid: hub\n---\n[[a]] and [[nowhere]]");
+      writeNote(vaultDir, "a.md", "---\nid: a\ntitle: A\n---\nA body.");
+      await syncVault(db.db, vaultDir);
+
+      const graph = getNote(db.db, "hub")!.graph!;
+      expect(graph.totalOutlinks).toBe(1);
+      expect(graph.totalBroken).toBe(1);
+      expect(graph.outlinks[0]).toMatchObject({ rawTarget: "a", resolvedId: "a" });
+      expect(graph.brokenLinks).toEqual(["nowhere"]);
+
+      const summary = getGraphSummary(db.db, "hub")!;
+      expect(summary.outlinks).toBe(2);
+      expect(summary.broken).toBe(1);
+      expect(summary.outlinks_preview).toEqual([{ id: "a", title: "A" }]);
+    } finally {
+      close();
+    }
+  });
+
+  it("treats an edge whose target note is gone as broken instead of surfacing it", async () => {
+    const { vaultDir, db, close } = createTempVault();
+    try {
+      writeNote(vaultDir, "src.md", "---\nid: src\n---\n[[target]]");
+      writeNote(vaultDir, "target.md", "---\nid: target\ntitle: Target\n---\nBody.");
+      await syncVault(db.db, vaultDir);
+
+      // An edge the batch resolver has not revisited yet must never surface.
+      db.db.prepare("UPDATE notes SET status = 'deleted' WHERE id = 'target'").run();
+
+      const graph = getNote(db.db, "src")!.graph!;
+      expect(graph.totalOutlinks).toBe(0);
+      expect(graph.brokenLinks).toContain("target");
+
+      const summary = getGraphSummary(db.db, "src")!;
+      expect(summary.outlinks).toBe(1);
+      expect(summary.broken).toBe(1);
+      expect(summary.outlinks_preview).toEqual([]);
+    } finally {
+      close();
+    }
+  });
+
+  it("counts an ambiguous link whose stem only matches case-insensitively", async () => {
+    const { vaultDir, db, close } = createTempVault();
+    try {
+      // The stem rule widens basenames with lower() and matches via LIKE, so a
+      // lowercase target must still reach an uppercase file name.
+      fs.mkdirSync(path.join(vaultDir, "a"), { recursive: true });
+      fs.mkdirSync(path.join(vaultDir, "b"), { recursive: true });
+      writeNote(vaultDir, "a/TROUBLESHOOTING.md", "---\nid: ts-a\ntitle: Troubleshooting A\n---\nBody A.");
+      writeNote(vaultDir, "b/TROUBLESHOOTING.md", "---\nid: ts-b\ntitle: Troubleshooting B\n---\nBody B.");
+      writeNote(vaultDir, "src.md", "---\nid: src\n---\nSee [[troubleshooting]].");
+      await syncVault(db.db, vaultDir);
+
+      for (const id of ["ts-a", "ts-b"]) {
+        const graph = getNote(db.db, id)!.graph!;
+        expect(graph.totalAmbiguous).toBe(1);
+        expect(graph.backlinks).toHaveLength(0);
+      }
     } finally {
       close();
     }

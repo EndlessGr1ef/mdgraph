@@ -9,6 +9,19 @@ export interface MarkdownHeading {
   path: string[];
 }
 
+/** Reference kinds a note may declare in its frontmatter `refs` block. */
+export const REF_KINDS = ["jira", "cwe", "pr", "branch", "repo"] as const;
+export type RefKind = (typeof REF_KINDS)[number];
+
+/**
+ * One external identifier a note is about. Values are canonical ("repo#520"),
+ * so an exact match is a B-tree seek rather than a full-text scan.
+ */
+export interface NoteRef {
+  kind: RefKind;
+  value: string;
+}
+
 export interface ParsedNote {
   id: string;
   path: string;
@@ -17,6 +30,9 @@ export interface ParsedNote {
   status: NoteStatus;
   tags: string[];
   aliases: string[];
+  refs: NoteRef[];
+  /** Declared refs that could not be canonicalized; surfaced by sync. */
+  refWarnings: string[];
   created: string | null;
   updated: string | null;
   frontmatter: Record<string, unknown>;
@@ -30,6 +46,8 @@ export interface SearchOptions {
   status?: string;
   type?: string;
   tag?: string;
+  /** Canonical reference filter, "kind:value" (kind ∈ jira|cwe|pr|branch|repo). */
+  ref?: string;
   /** Per-result graph summaries; on by default, set false to skip the edge lookup. */
   includeGraph?: boolean;
 }
@@ -41,6 +59,7 @@ export interface SearchResult {
   type: string;
   status: string;
   tags: string[];
+  refs: string[];
   snippet: string;
   outline: MarkdownHeading[];
   rank: number;
