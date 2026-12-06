@@ -96,6 +96,7 @@ export async function ensureNoteFresh(
     const raw = await fs.readFile(absolutePath, "utf8");
     if (sha256(raw) === recorded.hash) return { fresh: true, reindexed: false, stale: false };
     await indexFile(db, vaultRoot, absolutePath);
+    if (db.open) resolveAllEdges(db);
     return { fresh: false, reindexed: true, stale: false };
   } catch {
     return { fresh: false, reindexed: false, stale: true };

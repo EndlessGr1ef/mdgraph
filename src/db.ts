@@ -346,10 +346,25 @@ function escapeFtsQuery(query: string): string {
 }
 
 const CJK_RUN_RE = /\p{Script=Han}+/gu;
+const FTS_BOOLEAN_OPS = new Set(["AND", "OR", "NOT"]);
 
-function hasShortCjkRun(query: string): boolean {
+/**
+ * The FTS5 trigram tokenizer cannot match any run shorter than 3 characters
+ * (e.g. "AI", "Go", "检索"). Route queries containing a short CJK run or a
+ * short whitespace-delimited token through LIKE substring search instead,
+ * while leaving infix FTS5 boolean operators (AND/OR/NOT) intact.
+ */
+function needsSubstringFallback(query: string): boolean {
   for (const match of query.matchAll(CJK_RUN_RE)) {
     if ([...match[0]].length < 3) return true;
+  }
+  const tokens = query.split(/\s+/).filter(Boolean);
+  for (let index = 0; index < tokens.length; index += 1) {
+    const token = tokens[index];
+    const isInfixOp = index > 0 && index < tokens.length - 1 && FTS_BOOLEAN_OPS.has(token);
+    if (isInfixOp) continue;
+    const stripped = token.replace(/^["'(]+|["')]+$/g, "");
+    if (stripped.length > 0 && [...stripped].length < 3) return true;
   }
   return false;
 }
@@ -463,17 +478,18 @@ export function searchNotes(db: DatabaseHandle, query: string, options: SearchOp
   const anyMatch = options.match === "any" && terms.length > 1;
   const probe = anyMatch ? terms.join(" ") : normalized;
 
-  // The trigram tokenizer indexes CJK runs as single tokens, so 1-2 char
-  // queries can never match. Route those queries through LIKE substring
-  // search instead, with title matches ranked above path and body matches.
-  if (hasShortCjkRun(probe)) {
+  // The trigram tokenizer cannot match tokens shorter than 3 chars (CJK or
+  // ASCII like "AI"/"Go"). Route those queries through LIKE substring search
+  // across title, path, body, tags, and aliases.
+  if (needsSubstringFallback(probe)) {
     if (terms.length === 0) return [];
 
     const conditions = terms.map(
-      () => `(n.title LIKE ? ESCAPE '\\' OR n.path LIKE ? ESCAPE '\\' OR n.body LIKE ? ESCAPE '\\')`,
+      () =>
+        `(n.title LIKE ? ESCAPE '\\' OR n.path LIKE ? ESCAPE '\\' OR n.body LIKE ? ESCAPE '\\' OR EXISTS (SELECT 1 FROM tags t WHERE t.note_id = n.id AND t.tag LIKE ? ESCAPE '\\') OR EXISTS (SELECT 1 FROM aliases a WHERE a.note_id = n.id AND a.alias LIKE ? ESCAPE '\\'))`,
     );
     const tokenConditions = conditions.join(anyMatch ? " OR " : " AND ");
-    const likeParams = terms.flatMap((token) => Array<string>(3).fill(`%${escapeLike(token)}%`));
+    const likeParams = terms.flatMap((token) => Array<string>(5).fill(`%${escapeLike(token)}%`));
     const firstLike = `%${escapeLike(terms[0])}%`;
     // OR matching ranks by how many query terms a note hit, so one that covers
     // four terms outranks one that merely mentions a common word. Title hits
@@ -500,15 +516,21 @@ export function searchNotes(db: DatabaseHandle, query: string, options: SearchOp
       WHERE ${tokenConditions}${baseFilters}
       ORDER BY
         ${spreadOrder}
-        (n.title LIKE ? ESCAPE '\\') DESC, (n.path LIKE ? ESCAPE '\\') DESC, length(n.body), n.title
+        (n.title LIKE ? ESCAPE '\\') DESC,
+        (n.path LIKE ? ESCAPE '\\') DESC,
+        EXISTS (SELECT 1 FROM aliases a WHERE a.note_id = n.id AND a.alias LIKE ? ESCAPE '\\') DESC,
+        EXISTS (SELECT 1 FROM tags t WHERE t.note_id = n.id AND t.tag LIKE ? ESCAPE '\\') DESC,
+        length(n.body),
+        n.title
       LIMIT ?
-    `).all(...likeParams, ...params, ...spreadParams, firstLike, firstLike, limit) as Array<SearchRow & { body: string }>;
+    `).all(...likeParams, ...params, ...spreadParams, firstLike, firstLike, firstLike, firstLike, limit) as Array<SearchRow & { body: string }>;
 
     return toResults(
       rows.map(({ body, ...row }) => ({ ...row, rank: 0, snippet: makeSnippet(body, terms) })),
     );
   }
 
+  // Column weights align with notes_fts: note_id (UNINDEXED), title, path, body, tags, aliases.
   const sql = `
     SELECT
       n.id,
@@ -519,7 +541,7 @@ export function searchNotes(db: DatabaseHandle, query: string, options: SearchOp
       n.headings_json,
       COALESCE((SELECT group_concat(t.tag, ',') FROM tags t WHERE t.note_id = n.id), '') AS tags,
       snippet(notes_fts, 3, '[', ']', ' … ', 24) AS snippet,
-      bm25(notes_fts, 10.0, 8.0, 1.0, 4.0, 6.0) AS rank
+      bm25(notes_fts, 0.0, 10.0, 8.0, 1.0, 4.0, 6.0) AS rank
     FROM notes_fts
     JOIN notes n ON n.id = notes_fts.note_id
     WHERE notes_fts MATCH ?${baseFilters}

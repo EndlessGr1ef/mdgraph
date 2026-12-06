@@ -6,6 +6,53 @@ import { extractInlineTags } from "./tags.js";
 const WIKI_LINK_RE = /\[\[([^\]|#]+)(?:#[^\]|]+)?(?:\|[^\]]+)?\]\]/g;
 const MARKDOWN_LINK_RE = /\[[^\]]+\]\(([^)#]+)(?:#[^)]+)?\)/g;
 const ATX_HEADING_RE = /^(#{1,6})[ \t]+(.+?)\s*$/;
+const FENCE_OPEN_RE = /^[ \t]{0,3}(`{3,}|~{3,})/;
+const INLINE_CODE_RE = /(`+)([^\n]*?)\1/g;
+
+interface FenceState {
+  char: string;
+  length: number;
+}
+
+function updateFenceState(line: string, current: FenceState | undefined): { next: FenceState | undefined; isFenceLine: boolean } {
+  if (!current) {
+    const open = FENCE_OPEN_RE.exec(line);
+    if (!open) return { next: undefined, isFenceLine: false };
+    const marker = open[1];
+    // Per CommonMark, backtick info strings cannot contain backticks.
+    if (marker[0] === "`" && line.slice(open[0].length).includes("`")) {
+      return { next: undefined, isFenceLine: false };
+    }
+    return { next: { char: marker[0], length: marker.length }, isFenceLine: true };
+  }
+  const close = FENCE_OPEN_RE.exec(line);
+  if (
+    close &&
+    close[1][0] === current.char &&
+    close[1].length >= current.length &&
+    line.slice(close[0].length).trim() === ""
+  ) {
+    return { next: undefined, isFenceLine: true };
+  }
+  return { next: current, isFenceLine: false };
+}
+
+function stripCodeForLinks(body: string): string {
+  const proseLines: string[] = [];
+  let fence: FenceState | undefined;
+
+  for (const rawLine of body.split("\n")) {
+    const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+    const { next, isFenceLine } = updateFenceState(line, fence);
+    const insideFence = fence !== undefined || isFenceLine;
+    fence = next;
+    if (!insideFence) {
+      proseLines.push(line.replace(INLINE_CODE_RE, " "));
+    }
+  }
+
+  return proseLines.join("\n");
+}
 
 function asString(value: unknown, fallback = ""): string {
   if (typeof value === "string" && value.trim()) return value.trim();
@@ -27,11 +74,12 @@ function asStringArray(value: unknown): string[] {
 }
 
 function extractLinks(body: string): string[] {
+  const prose = stripCodeForLinks(body);
   const links = new Set<string>();
-  for (const match of body.matchAll(WIKI_LINK_RE)) {
+  for (const match of prose.matchAll(WIKI_LINK_RE)) {
     links.add(match[1].trim());
   }
-  for (const match of body.matchAll(MARKDOWN_LINK_RE)) {
+  for (const match of prose.matchAll(MARKDOWN_LINK_RE)) {
     const target = match[1].trim();
     // Notes link to HTML pages too, so both extensions form graph edges.
     if (/\.(md|html?)$/i.test(target)) {
@@ -67,27 +115,34 @@ export function extractHeadings(body: string): MarkdownHeading[] {
   const stack: MarkdownHeading[] = [];
   const seen = new Map<string, number>();
   let position = 0;
+  let fence: FenceState | undefined;
 
   const lines = body.split("\n");
   for (let index = 0; index < lines.length; index += 1) {
     const rawLine = lines[index];
     const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
-    const match = ATX_HEADING_RE.exec(line);
-    if (match) {
-      const level = match[1].length;
-      const text = match[2].replace(/[ \t]+#+[ \t]*$/, "").trim();
-      if (text) {
-        while (stack.length && stack[stack.length - 1].level >= level) stack.pop();
-        const heading: MarkdownHeading = {
-          level,
-          text,
-          slug: slugifyHeading(text, seen),
-          line: index + 1,
-          position,
-          path: [...stack.map((item) => item.text), text],
-        };
-        headings.push(heading);
-        stack.push(heading);
+    const { next, isFenceLine } = updateFenceState(line, fence);
+    const insideFence = fence !== undefined || isFenceLine;
+    fence = next;
+
+    if (!insideFence) {
+      const match = ATX_HEADING_RE.exec(line);
+      if (match) {
+        const level = match[1].length;
+        const text = match[2].replace(/[ \t]+#+[ \t]*$/, "").trim();
+        if (text) {
+          while (stack.length && stack[stack.length - 1].level >= level) stack.pop();
+          const heading: MarkdownHeading = {
+            level,
+            text,
+            slug: slugifyHeading(text, seen),
+            line: index + 1,
+            position,
+            path: [...stack.map((item) => item.text), text],
+          };
+          headings.push(heading);
+          stack.push(heading);
+        }
       }
     }
     position += rawLine.length + 1;

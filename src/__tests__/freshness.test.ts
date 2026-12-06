@@ -206,6 +206,24 @@ describe("ensureNoteFresh", () => {
       close();
     }
   });
+
+  it("re-resolves edges on inline reindex so newly added links show up as backlinks", async () => {
+    const { vaultDir, db, close } = createTempVault();
+    try {
+      writeNote(vaultDir, "source.md", "---\nid: source\ntitle: Source\n---\nNo links yet.");
+      writeNote(vaultDir, "target.md", "---\nid: target\ntitle: Target\n---\nTarget body.");
+      await syncVault(db.db, vaultDir);
+      expect(getNote(db.db, "target")?.graph?.totalBacklinks).toBe(0);
+
+      writeNote(vaultDir, "source.md", "---\nid: source\ntitle: Source\n---\nNow links to [[target]].");
+      const freshness = await ensureNoteFresh(db.db, vaultDir, "source");
+      expect(freshness).toEqual({ fresh: false, reindexed: true, stale: false });
+
+      expect(getNote(db.db, "target")?.graph?.backlinks.map((b) => b.resolvedId)).toEqual(["source"]);
+    } finally {
+      close();
+    }
+  });
 });
 
 describe("read-time freshness in mdgraph_explore_notes", () => {

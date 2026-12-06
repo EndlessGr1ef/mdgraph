@@ -1741,4 +1741,124 @@ describe("mdgraph core behaviors", () => {
     ).toThrow("duplicate note id");
     expect(calls).toBe(1);
   });
+
+  // -----------------------------------------------------------------------
+  // 20. Search ranking (bm25 column alignment) and short ASCII fallback
+  // -----------------------------------------------------------------------
+  it("ranks path and alias matches above body-only matches via aligned bm25 weights", async () => {
+    const { vaultDir, db, close } = createTempVault();
+    try {
+      writeNote(
+        vaultDir,
+        "zephyr-guide.md",
+        "---\nid: by-path\ntitle: General Notes\n---\nUnrelated body text.",
+      );
+      writeNote(
+        vaultDir,
+        "other-a.md",
+        "---\nid: by-alias\ntitle: General Notes\naliases: [zephyr]\n---\nUnrelated body text.",
+      );
+      writeNote(
+        vaultDir,
+        "other-b.md",
+        "---\nid: by-body\ntitle: General Notes\n---\nMentioning zephyr once in the body.",
+      );
+      await syncVault(db.db, vaultDir);
+
+      const results = searchNotes(db.db, "zephyr");
+      expect(results.map((r) => r.id)).toEqual(["by-path", "by-alias", "by-body"]);
+    } finally {
+      close();
+    }
+  });
+
+  it("finds notes for 1-2 char ASCII queries including tag and alias matches", async () => {
+    const { vaultDir, db, close } = createTempVault();
+    try {
+      writeNote(vaultDir, "ai-title.md", "---\nid: ai-title\ntitle: AI Overview\n---\nGeneral overview.");
+      writeNote(vaultDir, "ai-tag.md", "---\nid: ai-tag\ntitle: Notes\ntags: [ai]\n---\nGeneral notes.");
+      writeNote(vaultDir, "go-alias.md", "---\nid: go-alias\ntitle: Golang\naliases: [Go]\n---\nRuntime notes.");
+      writeNote(vaultDir, "unrelated.md", "---\nid: unrelated\ntitle: Rust\n---\nSystems language.");
+      await syncVault(db.db, vaultDir);
+
+      const aiHits = searchNotes(db.db, "AI");
+      expect(aiHits.map((r) => r.id)).toEqual(["ai-title", "ai-tag"]);
+
+      const goHits = searchNotes(db.db, "Go");
+      expect(goHits.map((r) => r.id)).toEqual(["go-alias"]);
+
+      const multiHits = searchNotes(db.db, "AI Overview");
+      expect(multiHits.map((r) => r.id)).toEqual(["ai-title"]);
+    } finally {
+      close();
+    }
+  });
+
+  // -----------------------------------------------------------------------
+  // 21. Parser ignores links and headings inside code blocks / inline code
+  // -----------------------------------------------------------------------
+  it("ignores wiki and markdown links inside fenced code blocks and inline code", async () => {
+    const { vaultDir, db, close } = createTempVault();
+    try {
+      writeNote(vaultDir, "real-target.md", "---\nid: real-target\ntitle: Real Target\n---\nTarget.");
+      writeNote(
+        vaultDir,
+        "code-links.md",
+        [
+          "---",
+          "id: code-links",
+          "title: Code Links",
+          "---",
+          "Replace text nodes with `[[[T0]]]` and `[fake](ghost.md)` tokens.",
+          "```ts",
+          "const sample = '[[fenced-wiki]] and [fenced](fenced.md)';",
+          "```",
+          "~~~md",
+          "[[tilde-wiki]]",
+          "~~~",
+          "Real prose link to [[real-target]].",
+        ].join("\n"),
+      );
+      await syncVault(db.db, vaultDir);
+
+      const graph = getNote(db.db, "code-links")!.graph!;
+      expect(graph.outlinks.map((l) => l.resolvedId)).toEqual(["real-target"]);
+      expect(graph.brokenLinks).toEqual([]);
+    } finally {
+      close();
+    }
+  });
+
+  it("ignores # comments inside fenced code blocks while keeping heading line/position offsets", async () => {
+    const { vaultDir, db, close } = createTempVault();
+    try {
+      const body = [
+        "# Intro",
+        "```bash",
+        "# not a heading",
+        "## also not a heading",
+        "```",
+        "## Real Section",
+        "~~~sh",
+        "# tilde comment",
+        "~~~",
+        "### After Tilde",
+      ].join("\n");
+      writeNote(vaultDir, "code-headings.md", `---\nid: code-headings\ntitle: Code Headings\n---\n${body}`);
+      await syncVault(db.db, vaultDir);
+
+      const note = getNote(db.db, "code-headings")!;
+      expect(note.outline.map((h) => ({ text: h.text, line: h.line, level: h.level }))).toEqual([
+        { text: "Intro", line: 1, level: 1 },
+        { text: "Real Section", line: 6, level: 2 },
+        { text: "After Tilde", line: 10, level: 3 },
+      ]);
+      // Position offsets must still point at the exact heading line in body.
+      for (const heading of note.outline) {
+        expect(note.body.slice(heading.position).startsWith("#")).toBe(true);
+      }
+    } finally {
+      close();
+    }
+  });
 });
