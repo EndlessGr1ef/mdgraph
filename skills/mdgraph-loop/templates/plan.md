@@ -1,5 +1,5 @@
 ---
-id: 10_tasks_yyyymmdd_hhmmss_short-kebab-name_plan
+id: 10_tasks_yyyymmdd_short-kebab-name_plan
 title: Task Title Plan
 description: Plan for Task Title
 type: plan

@@ -16,11 +16,11 @@ Write the summary to `progress.md` `## Result`.
 
 ## 2. Decide knowledge destination
 
-Crystallize is the only phase that moves documents out of the task folder. All earlier task documents live under `10_tasks/<timestamp>/`; only here may they be routed to `20_research/` or `30_knowledge/`. Do not create knowledge/research notes in those locations during earlier phases.
+Crystallize is the only phase that moves documents out of the task folder. All earlier task documents live under `10_tasks/<yyyymmdd_slug>/`; only here may they be routed to `20_research/` or `30_knowledge/`. Do not create knowledge/research notes in those locations during earlier phases.
 
 If nothing is reusable, record `Knowledge crystallized: none` in `## Result` and skip to Close.
 
-Otherwise search mdgraph for related documents (project name, feature name, key technical terms). When a likely hub note exists (e.g. the project knowledge note), start from `mdgraph_get_graph` (direction `both`, depth 1–2) to find connected notes and tasks, then search to fill gaps. Decide by **process vs end state** first: if the output is a reusable, stable conclusion (the answer / how-to), route to `30_knowledge/`. If the output is still an investigation — what was tried, sources, open questions, ongoing findings — route to `20_research/` (timestamped, `type: research`) instead. Then within `30_knowledge/`, decide by priority:
+Otherwise search mdgraph for related documents (project name, feature name, key technical terms). When a likely hub note exists (e.g. the project knowledge note), start from `mdgraph_get_graph` (direction `both`, depth 1–2) to find connected notes and tasks, then search to fill gaps. Decide by **process vs end state** first: if the output is a reusable, stable conclusion (the answer / how-to), route to `30_knowledge/`. If the output is still an investigation — what was tried, sources, open questions, ongoing findings — route to `20_research/` (date-prefixed, `type: research`) instead. Then within `30_knowledge/`, decide by priority:
 
 | Priority | Condition | Action |
 |----------|-----------|--------|
@@ -34,7 +34,7 @@ Vault-only rule: never modify workflow state files outside the vault; never modi
 
 - Prefer `mdgraph_update_note` / `mdgraph_create_note`; fallback is file write + `mdgraph_sync`.
 - Update: merge into the relevant existing section, preserve overall structure, update `updated`.
-- Create: use `30_knowledge/_template.md` as reference; semantic kebab-case filename (not a timestamp).
+- Create: use `30_knowledge/_template.md` as reference; semantic kebab-case filename (no date prefix).
 - Required frontmatter: `type`, `tags`, `created`, `updated`.
 - Add `Source: [[task-id]]` in the body.
 

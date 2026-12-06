@@ -70,11 +70,13 @@ Vault root ignore file at `<vault>/.mdgraphignore`:
 4. Use stable frontmatter with a stable `id`.
 5. Write Markdown first; let MDGraph index it afterward (`mdgraph_create_note` or direct file write + `mdgraph_sync`).
 
-For timestamped names, use current local date/time:
+For date-prefixed names, use the current local date:
 
 ```
-yyyymmdd_hhmmss_short-kebab-name.md
+yyyymmdd_short-kebab-name.md
 ```
+
+If that name already exists (same date and same slug), append `-2`, `-3`, … to the slug; the earliest note keeps the bare name. Never overwrite an existing file.
 
 ## Updating Notes Safely
 

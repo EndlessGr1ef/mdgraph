@@ -1,5 +1,5 @@
 ---
-id: 10_tasks_yyyymmdd_hhmmss_short-kebab-name
+id: 10_tasks_yyyymmdd_short-kebab-name
 title: Task Title
 description: One-sentence task summary
 type: agent_task

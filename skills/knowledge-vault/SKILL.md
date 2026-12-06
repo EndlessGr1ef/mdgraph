@@ -16,7 +16,7 @@ Local Markdown knowledge vault for long-term memory. Markdown files are the dura
 
 > [!summary] TL;DR
 > - Vault root: `<vault-root>/` with 4 directories: `10_tasks/`, `20_research/`, `30_knowledge/`, `90_archive/`
-> - Timestamp prefix (`yyyymmdd_hhmmss_`) for agent tasks/research/archive; semantic names for `30_knowledge/`
+> - Date prefix (`yyyymmdd_`) for agent tasks/research/archive; semantic names for `30_knowledge/`
 > - Every note needs a stable `id`, a non-empty `type`, and at least one `tag`
 > - MDGraph indexes notes; `mdgraph_*` MCP tools for search/explore/create/update
 
@@ -24,14 +24,14 @@ Local Markdown knowledge vault for long-term memory. Markdown files are the dura
 
 ```
 <vault-root>/
-├── 10_tasks/       # Agent task records, timestamped
+├── 10_tasks/       # Agent task records, date-prefixed
 ├── 20_research/    # Investigation process — surveys, sources, open questions
 ├── 30_knowledge/   # Reusable end state — concepts, projects, people, tools, how-to
 │   ├── concepts/
 │   ├── projects/
 │   ├── people/
 │   └── tools/
-└── 90_archive/     # Archived, timestamped
+└── 90_archive/     # Archived, date-prefixed
 ```
 
 ## Routing Table

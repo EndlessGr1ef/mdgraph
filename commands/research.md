@@ -49,7 +49,7 @@ $ARGUMENTS
 
 5. **Vault sinking is optional**
    - If the result is likely reusable, ask: `Save this research to <vault-root>/20_research/?`
-   - If the user says yes, write a timestamped research note using KnowledgeVault rules.
+   - If the user says yes, write a date-prefixed research note using KnowledgeVault rules.
    - If the research should become implementation work, suggest starting an mdgraph-loop task with `/loop-init` instead of entering the phase workflow silently.
 
 ## Constraints

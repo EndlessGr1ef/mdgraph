@@ -48,7 +48,7 @@ When a `20_research/` investigation reaches a reusable, stable conclusion, cryst
 
 ## Common Pitfalls
 
-- Do not create untimestamped files in `10_tasks/`, `20_research/`, or `90_archive/` except `_template.md`.
+- Do not create files without the `yyyymmdd_` date prefix in `10_tasks/`, `20_research/`, or `90_archive/` except `_template.md`.
 - Do not treat `.mdgraph/*.db` as authoritative data.
 - Do not rely on template notes as real knowledge; templates are ignored by MDGraph indexing.
 - Do not overwrite notes just because a generated title collides; search first and choose update vs new note deliberately.

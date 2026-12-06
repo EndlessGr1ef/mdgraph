@@ -21,21 +21,23 @@ Under `30_knowledge/`:
 
 ## Naming Rules
 
-### Timestamp-prefixed folders
+### Date-prefixed names
 
-Use `yyyymmdd_hhmmss_name.md` or `yyyymmdd_hhmmss_name/` for:
+Use `yyyymmdd_name.md` or `yyyymmdd_name/` for:
 
 - `10_tasks/`
 - `20_research/`
 - `90_archive/`
 
-Examples:
+The prefix is the date only — no hour-minute-second. Examples:
 
 ```
-10_tasks/20260603_191200_mdgraph-read-note/
-20_research/20260603_192000_local-first-knowledge-graph.md
-90_archive/20260603_193000_old-agent-task.md
+10_tasks/20260603_mdgraph-read-note/
+20_research/20260603_local-first-knowledge-graph.md
+90_archive/20260603_old-agent-task.md
 ```
+
+**Collision rule:** when the same date and the same slug already exist, append a numeric suffix to the slug — `yyyymmdd_name-2`, `yyyymmdd_name-3`, and so on. The earliest note keeps the bare name. Never overwrite an existing file; create the suffixed name instead.
 
 ### Semantic names
 
@@ -57,7 +59,7 @@ Use stable kebab-case names for `30_knowledge/` (long-term linking):
 - **30_knowledge/** — the *end state*: durable, reusable conclusions, concepts, project context, people, tools, and how-to knowledge; add `tags: [evergreen]` for timeless content
 - **90_archive/** — completed or obsolete material that should remain searchable but not active; keep the original `type` and use `status: archived`
 
-When a note mixes both, write the investigation under `20_research/` (timestamped, `type: research`) and, once the reusable conclusion is stable, crystallize it into `30_knowledge/`; do not duplicate the same material in both folders.
+When a note mixes both, write the investigation under `20_research/` (date-prefixed, `type: research`) and, once the reusable conclusion is stable, crystallize it into `30_knowledge/`; do not duplicate the same material in both folders.
 
 ## Template Files
 
