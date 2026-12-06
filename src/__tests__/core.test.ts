@@ -1530,6 +1530,54 @@ describe("mdgraph core behaviors", () => {
     }
   });
 
+  it("match: any returns partial hits that AND semantics reject", async () => {
+    const { vaultDir, db, close } = createTempVault();
+    try {
+      writeNote(vaultDir, "tunnel.md", "---\nid: tunnel\ntitle: 远程访问 隧道\n---\nfrp 隧道与 totp 闸门。");
+      writeNote(vaultDir, "unrelated.md", "---\nid: unrelated\ntitle: 别的\n---\n完全无关的内容。");
+      await syncVault(db.db, vaultDir);
+
+      // No note holds every term, which is what a long question looks like.
+      expect(searchNotes(db.db, "远程访问 frp 隧道 文档")).toHaveLength(0);
+      const any = searchNotes(db.db, "远程访问 frp 隧道 文档", { match: "any" });
+      expect(any.map((r) => r.id)).toContain("tunnel");
+      expect(any.map((r) => r.id)).not.toContain("unrelated");
+    } finally {
+      close();
+    }
+  });
+
+  it("match: any ranks a note covering more terms above one covering fewer", async () => {
+    const { vaultDir, db, close } = createTempVault();
+    try {
+      writeNote(vaultDir, "many.md", "---\nid: many\ntitle: 全部命中\n---\n远程访问 frp 隧道 文档 都在这里。");
+      writeNote(vaultDir, "few.md", "---\nid: few\ntitle: 只沾一个\n---\n只有远程访问这一个词。");
+      await syncVault(db.db, vaultDir);
+
+      const results = searchNotes(db.db, "远程访问 frp 隧道 文档", { match: "any" });
+      expect(results.map((r) => r.id)).toEqual(["many", "few"]);
+    } finally {
+      close();
+    }
+  });
+
+  it("match: any splits a space-less Chinese question into matching bigrams", async () => {
+    const { vaultDir, db, close } = createTempVault();
+    try {
+      writeNote(vaultDir, "remote.md", "---\nid: remote\ntitle: 远程访问链路\n---\n隧道与闸门的说明。");
+      writeNote(vaultDir, "cook.md", "---\nid: cook\ntitle: 红烧肉\n---\n炒糖色，慢炖四十分钟。");
+      await syncVault(db.db, vaultDir);
+
+      // One Han run with no spaces: AND would demand the exact phrase.
+      expect(searchNotes(db.db, "远程访问链路怎么用")).toHaveLength(0);
+      const any = searchNotes(db.db, "远程访问链路怎么用", { match: "any" });
+      expect(any.map((r) => r.id)).toContain("remote");
+      expect(any.map((r) => r.id)).not.toContain("cook");
+    } finally {
+      close();
+    }
+  });
+
   it("rebuilds when the FTS table does not use the trigram tokenizer", async () => {
     const tmpDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "mdgraph-test-")));
     const vaultDir = path.join(tmpDir, "vault");

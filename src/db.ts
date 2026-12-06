@@ -358,6 +358,35 @@ function normalizeQuery(query: string): string {
   return query.normalize("NFKC").trim();
 }
 
+const HAN_CHAR_RE = /\p{Script=Han}/u;
+const QUERY_SEGMENT_RE = /\p{Script=Han}+|[^\p{Script=Han}]+/gu;
+/** Upper bound on expanded OR terms, so a pasted paragraph cannot blow up the query. */
+const MAX_ANY_TERMS = 24;
+
+/**
+ * Expand query terms for OR matching. A Chinese question arrives as one long
+ * Han run with no spaces, so the whole run has to be broken into bigrams or the
+ * OR has nothing granular to match on. Non-CJK segments pass through unchanged.
+ */
+export function expandAnyTerms(tokens: string[]): string[] {
+  const out: string[] = [];
+  for (const token of tokens) {
+    for (const [segment] of token.matchAll(QUERY_SEGMENT_RE)) {
+      // Punctuation carries no meaning here and would match almost every note.
+      if (!/[\p{L}\p{N}]/u.test(segment)) continue;
+      const chars = [...segment];
+      if (!HAN_CHAR_RE.test(segment) || chars.length <= 2) {
+        out.push(segment);
+        continue;
+      }
+      for (let index = 0; index + 1 < chars.length; index += 1) {
+        out.push(chars[index] + chars[index + 1]);
+      }
+    }
+  }
+  return [...new Set(out)].slice(0, MAX_ANY_TERMS);
+}
+
 function escapeLike(value: string): string {
   return value.replace(/[\\%_]/g, (char) => `\\${char}`);
 }
@@ -427,18 +456,35 @@ export function searchNotes(db: DatabaseHandle, query: string, options: SearchOp
       ...(options.includeGraph === false ? {} : { graph: getGraphSummary(db, row.id) }),
     }));
 
+  // "any" ORs the terms and ranks by how many matched; "all" keeps the precise
+  // AND semantics `mdgraph_search` promises.
+  const tokens = normalized.split(/\s+/).filter(Boolean);
+  const terms = options.match === "any" ? expandAnyTerms(tokens) : tokens;
+  const anyMatch = options.match === "any" && terms.length > 1;
+  const probe = anyMatch ? terms.join(" ") : normalized;
+
   // The trigram tokenizer indexes CJK runs as single tokens, so 1-2 char
   // queries can never match. Route those queries through LIKE substring
   // search instead, with title matches ranked above path and body matches.
-  if (hasShortCjkRun(normalized)) {
-    const tokens = normalized.split(/\s+/).filter(Boolean);
-    if (tokens.length === 0) return [];
+  if (hasShortCjkRun(probe)) {
+    if (terms.length === 0) return [];
 
-    const tokenConditions = tokens
-      .map(() => `(n.title LIKE ? ESCAPE '\\' OR n.path LIKE ? ESCAPE '\\' OR n.body LIKE ? ESCAPE '\\')`)
-      .join(" AND ");
-    const likeParams = tokens.flatMap((token) => Array<string>(3).fill(`%${escapeLike(token)}%`));
-    const firstLike = `%${escapeLike(tokens[0])}%`;
+    const conditions = terms.map(
+      () => `(n.title LIKE ? ESCAPE '\\' OR n.path LIKE ? ESCAPE '\\' OR n.body LIKE ? ESCAPE '\\')`,
+    );
+    const tokenConditions = conditions.join(anyMatch ? " OR " : " AND ");
+    const likeParams = terms.flatMap((token) => Array<string>(3).fill(`%${escapeLike(token)}%`));
+    const firstLike = `%${escapeLike(terms[0])}%`;
+    // OR matching ranks by how many query terms a note hit, so one that covers
+    // four terms outranks one that merely mentions a common word. Title hits
+    // count double: the note named after the question is usually the answer.
+    const titleConditions = terms.map(() => `(n.title LIKE ? ESCAPE '\\')`);
+    const spreadOrder = anyMatch
+      ? `(${conditions.join(" + ")}) + 2 * (${titleConditions.join(" + ")}) DESC,`
+      : "";
+    const spreadParams = anyMatch
+      ? [...likeParams, ...terms.map((term) => `%${escapeLike(term)}%`)]
+      : [];
 
     const rows = db.prepare(`
       SELECT
@@ -452,12 +498,14 @@ export function searchNotes(db: DatabaseHandle, query: string, options: SearchOp
         COALESCE((SELECT group_concat(t.tag, ',') FROM tags t WHERE t.note_id = n.id), '') AS tags
       FROM notes n
       WHERE ${tokenConditions}${baseFilters}
-      ORDER BY (n.title LIKE ? ESCAPE '\\') DESC, (n.path LIKE ? ESCAPE '\\') DESC, length(n.body), n.title
+      ORDER BY
+        ${spreadOrder}
+        (n.title LIKE ? ESCAPE '\\') DESC, (n.path LIKE ? ESCAPE '\\') DESC, length(n.body), n.title
       LIMIT ?
-    `).all(...likeParams, ...params, firstLike, firstLike, limit) as Array<SearchRow & { body: string }>;
+    `).all(...likeParams, ...params, ...spreadParams, firstLike, firstLike, limit) as Array<SearchRow & { body: string }>;
 
     return toResults(
-      rows.map(({ body, ...row }) => ({ ...row, rank: 0, snippet: makeSnippet(body, tokens) })),
+      rows.map(({ body, ...row }) => ({ ...row, rank: 0, snippet: makeSnippet(body, terms) })),
     );
   }
 
@@ -481,11 +529,15 @@ export function searchNotes(db: DatabaseHandle, query: string, options: SearchOp
 
   const run = (ftsQuery: string) => db.prepare(sql).all(ftsQuery, ...params, limit) as SearchRow[];
 
+  // FTS5 ANDs space-separated terms implicitly, so a long question matches
+  // nothing. "any" ORs the escaped terms and lets bm25 reward multi-term hits.
+  const ftsQuery = anyMatch ? terms.map(escapeFtsQuery).join(" OR ") : normalized;
+
   let rows;
   try {
-    rows = run(normalized);
+    rows = run(ftsQuery);
   } catch {
-    rows = run(escapeFtsQuery(normalized));
+    rows = anyMatch ? [] : run(escapeFtsQuery(normalized));
   }
 
   return toResults(rows);

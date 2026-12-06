@@ -1,5 +1,5 @@
 import type { Database as DatabaseHandle } from "better-sqlite3";
-import { getNote, searchNotes, sha256 } from "./db.js";
+import { expandAnyTerms, getNote, searchNotes, sha256 } from "./db.js";
 import type { MarkdownHeading, SearchResult } from "./types.js";
 
 /**
@@ -155,12 +155,16 @@ export function isWeakMatch(
   if (results.length === 0) return true;
   const top = results[0];
   const haystack = `${top.title} ${top.path} ${top.snippet}`.toLowerCase();
-  const tokens = query
-    .normalize("NFKC")
-    .toLowerCase()
-    .split(/\s+/)
-    .filter(Boolean);
-  return !tokens.some((token) => haystack.includes(token));
+  // Same expansion the search used: raw whitespace tokens alone would report a
+  // long Chinese question as weak even when its bigrams matched the title.
+  const tokens = expandAnyTerms(
+    query
+      .normalize("NFKC")
+      .toLowerCase()
+      .split(/\s+/)
+      .filter(Boolean),
+  );
+  return !tokens.some((token) => haystack.includes(token.toLowerCase()));
 }
 
 function isTinyBody(body: string): boolean {
@@ -233,7 +237,9 @@ export function sliceBody(body: string, headings: MarkdownHeading[], cap: number
 }
 
 export function exploreNotes(db: DatabaseHandle, query: string, opts: ExploreOptions = {}): ExploreResult {
-  const results = searchNotes(db, query, { limit: 50, includeGraph: false });
+  // Explore answers questions, which are long; OR the terms so one missing word
+  // cannot empty the result, and let the ranking bring the best-covered note up.
+  const results = searchNotes(db, query, { limit: 50, includeGraph: false, match: "any" });
   const maxNotes = Math.max(2, Math.min(opts.maxNotes ?? DEFAULT_MAX_NOTES, 5));
 
   const answerNotes: ExploreAnswerNote[] = [];

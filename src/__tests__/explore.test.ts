@@ -147,6 +147,35 @@ describe("mdgraph_explore_notes", () => {
     expect(isWeakMatch("anything", [])).toBe(true);
   });
 
+  // 2b. A long question still lands on the note that covers most of it, instead
+  // of returning nothing because no note repeats every word.
+  it("answers a long question that no single note matches word for word", async () => {
+    const { vaultDir, db, close } = createTempVault();
+    try {
+      writeNote(
+        vaultDir,
+        "tunnel.md",
+        `---\nid: tunnel\ntitle: 远程访问链路\n---\nfrp 隧道 + totp 闸门都在这里。\n${longBody("tunnel", 10)}`,
+      );
+      writeNote(
+        vaultDir,
+        "other.md",
+        `---\nid: other\ntitle: 无关笔记\n---\n只提了一句远程访问，其余都在讲别的东西。\n${longBody("other", 10)}`,
+      );
+      await syncVault(db.db, vaultDir);
+
+      const question = "远程访问 链路 frp 隧道 totp 闸门 手记";
+      // AND semantics would return nothing, which is the bug this guards.
+      expect(searchNotes(db.db, question)).toHaveLength(0);
+
+      const result = exploreNotes(db.db, question);
+      expect(result.answerNotes[0]?.id).toBe("tunnel");
+      expect(result.lowConfidence).toBe(false);
+    } finally {
+      close();
+    }
+  });
+
   // 3. Session dedup: same note served twice → pointer on the second call.
   it("replaces an unchanged already-served body with a pointer", async () => {
     const { vaultDir, db, close } = createTempVault();

@@ -32,6 +32,12 @@ export interface SearchOptions {
   tag?: string;
   /** Per-result graph summaries; on by default, set false to skip the edge lookup. */
   includeGraph?: boolean;
+  /**
+   * How the query's whitespace-delimited terms combine. "all" (default) keeps
+   * the precise AND semantics `mdgraph_search` promises; "any" ORs the terms
+   * and ranks by how many matched, so a long question still returns something.
+   */
+  match?: "all" | "any";
 }
 
 export interface SearchResult {
