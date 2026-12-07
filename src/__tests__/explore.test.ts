@@ -147,6 +147,21 @@ describe("mdgraph_explore_notes", () => {
     expect(isWeakMatch("anything", [])).toBe(true);
   });
 
+  it("isWeakMatch requires multi-term coverage on longer queries", () => {
+    // Only 1 of 4 terms ("freeze") appears in the top hit -> weak match.
+    expect(
+      isWeakMatch("PostgreSQL vacuum freeze tuning", [
+        { title: "Translation", path: "note.md", snippet: "... freeze mode ..." },
+      ]),
+    ).toBe(true);
+    // 2 of 4 terms appear -> strong enough entry point.
+    expect(
+      isWeakMatch("PostgreSQL vacuum freeze tuning", [
+        { title: "PostgreSQL tuning", path: "pg.md", snippet: "... vacuum settings ..." },
+      ]),
+    ).toBe(false);
+  });
+
   // 2b. A long question still lands on the note that covers most of it, instead
   // of returning nothing because no note repeats every word.
   it("answers a long question that no single note matches word for word", async () => {

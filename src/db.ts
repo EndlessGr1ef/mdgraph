@@ -375,11 +375,26 @@ function normalizeQuery(query: string): string {
 
 const HAN_CHAR_RE = /\p{Script=Han}/u;
 const QUERY_SEGMENT_RE = /\p{Script=Han}+|[^\p{Script=Han}]+/gu;
+const EDGE_PUNCT_RE = /^[()[\]{}（）【】「」『』,，。;；:：!！?？"'、]+|[()[\]{}（）【】「」『』,，。;；:：!！?？"'、]+$/gu;
 /** Common Chinese question/function words split out before bigram expansion so filler terms do not drown out keywords. */
 const CJK_STOPWORD_RE =
   /(?:为什么|怎么样|怎么|如何|为何|怎样|有哪些|有什么|是什么|是不是|能不能|可以吗|会出现|出现|或者|还是|以及|关于|进行|一个|一些|哪些|什么|这个|那个|这里|那里|吗|呢|的|了|是|和|与|及|或)/gu;
+/** Common English question/function words dropped in "any" mode so short stopwords do not force LIKE fallback or drown out keywords. */
+const EN_STOPWORDS = new Set([
+  "a", "an", "the", "and", "or", "but", "in", "on", "at", "to", "for", "of", "with", "by", "from",
+  "is", "are", "was", "were", "be", "been", "being", "am", "do", "does", "did", "have", "has", "had",
+  "can", "could", "will", "would", "shall", "should", "may", "might", "must",
+  "what", "which", "who", "whom", "whose", "when", "where", "why", "how",
+  "this", "that", "these", "those", "between", "among", "about", "into", "through",
+  "during", "before", "after", "then", "there", "here", "all", "any", "both", "each",
+  "more", "most", "other", "some", "such", "no", "nor", "not", "only", "own", "same", "so", "than", "too", "very",
+]);
 /** Upper bound on expanded OR terms, so a pasted paragraph cannot blow up the query. */
 const MAX_ANY_TERMS = 24;
+
+function stripEdgePunct(token: string): string {
+  return token.replace(EDGE_PUNCT_RE, "");
+}
 
 function expandHanSegment(segment: string): string[] {
   const pieces = segment.split(CJK_STOPWORD_RE).filter(Boolean);
@@ -403,7 +418,8 @@ function expandHanSegment(segment: string): string[] {
 /**
  * Expand query terms for OR matching. A Chinese question arrives as one long
  * Han run with no spaces, so filler words are split out and the remaining Han
- * runs are broken into bigrams. Non-CJK segments pass through unchanged.
+ * runs are broken into bigrams. Non-CJK segments strip edge punctuation and
+ * skip English stopwords.
  */
 export function expandAnyTerms(tokens: string[]): string[] {
   const out: string[] = [];
@@ -413,7 +429,11 @@ export function expandAnyTerms(tokens: string[]): string[] {
       // Punctuation carries no meaning here and would match almost every note.
       if (!/[\p{L}\p{N}]/u.test(segment)) continue;
       if (!HAN_CHAR_RE.test(segment)) {
-        out.push(segment);
+        const cleaned = stripEdgePunct(segment);
+        if (!cleaned) continue;
+        fallback.push(cleaned);
+        if (EN_STOPWORDS.has(cleaned.toLowerCase())) continue;
+        out.push(cleaned);
         continue;
       }
       fallback.push(segment);
@@ -503,7 +523,7 @@ export function searchNotes(db: DatabaseHandle, query: string, options: SearchOp
   // "any" ORs the terms and ranks by how many matched; "all" keeps the precise
   // AND semantics `mdgraph_search` promises.
   const tokens = normalized.split(/\s+/).filter(Boolean);
-  const terms = options.match === "any" ? expandAnyTerms(tokens) : tokens;
+  const terms = options.match === "any" ? expandAnyTerms(tokens) : tokens.map(stripEdgePunct).filter(Boolean);
   const anyMatch = options.match === "any" && terms.length > 1;
   const probe = anyMatch ? terms.join(" ") : normalized;
 

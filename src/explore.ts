@@ -164,7 +164,11 @@ export function isWeakMatch(
       .split(/\s+/)
       .filter(Boolean),
   );
-  return !tokens.some((token) => haystack.includes(token.toLowerCase()));
+  if (tokens.length === 0) return true;
+  const matched = tokens.filter((token) => haystack.includes(token.toLowerCase())).length;
+  if (tokens.length <= 2) return matched === 0;
+  const required = Math.min(tokens.length, Math.max(2, Math.ceil(tokens.length * 0.25)));
+  return matched < required;
 }
 
 function isTinyBody(body: string): boolean {

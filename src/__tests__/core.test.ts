@@ -1892,4 +1892,27 @@ describe("mdgraph core behaviors", () => {
     // Stopword-only input still falls back to a non-empty term list.
     expect(expandAnyTerms(["为什么"]).length).toBeGreaterThan(0);
   });
+
+  it("drops English stopwords and strips wrapping punctuation in search and expandAnyTerms", async () => {
+    const { vaultDir, db, close } = createTempVault();
+    try {
+      writeNote(
+        vaultDir,
+        "oauth.md",
+        "---\nid: oauth\ntitle: OAuth 微信扫码登录\n---\nOAuth login with 微信.",
+      );
+      await syncVault(db.db, vaultDir);
+
+      expect(searchNotes(db.db, "OAuth (微信)").map((r) => r.id)).toEqual(["oauth"]);
+      expect(expandAnyTerms(["what", "is", "the", "difference", "between", "TUN", "and", "frp:"])).toEqual([
+        "difference",
+        "TUN",
+        "frp",
+      ]);
+      // Stopword-only input falls back so it is not emptied.
+      expect(expandAnyTerms(["what", "is"])).toEqual(["what", "is"]);
+    } finally {
+      close();
+    }
+  });
 });
