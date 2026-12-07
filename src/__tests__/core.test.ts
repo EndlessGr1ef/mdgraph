@@ -4,7 +4,7 @@ import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import Database from "better-sqlite3";
-import { getGraph, openDb, searchNotes, getNote, getStatus, markDeleted, CURRENT_SCHEMA_VERSION, withWriteRetry, NOTE_BASENAME_EXPR } from "../db.js";
+import { expandAnyTerms, getGraph, openDb, searchNotes, getNote, getStatus, markDeleted, CURRENT_SCHEMA_VERSION, withWriteRetry, NOTE_BASENAME_EXPR } from "../db.js";
 import { syncVault, indexFile } from "../indexer.js";
 import { resolveDbPath, toRelativePath } from "../paths.js";
 import { updateNote, createNote } from "../mcp.js";
@@ -1860,5 +1860,36 @@ describe("mdgraph core behaviors", () => {
     } finally {
       close();
     }
+  });
+
+  // -----------------------------------------------------------------------
+  // 22. Hyphenated FTS5 queries & CJK stopword filtering in expandAnyTerms
+  // -----------------------------------------------------------------------
+  it("matches hyphenated terms in FTS5 search instead of treating '-' as NOT", async () => {
+    const { vaultDir, db, close } = createTempVault();
+    try {
+      writeNote(
+        vaultDir,
+        "oauth.md",
+        "---\nid: select-ai-oauth\ntitle: Select AI OAuth\ntags: [select-ai]\n---\nOAuth login flow for select-ai.",
+      );
+      await syncVault(db.db, vaultDir);
+
+      const results = searchNotes(db.db, "select-ai oauth");
+      expect(results.map((r) => r.id)).toEqual(["select-ai-oauth"]);
+    } finally {
+      close();
+    }
+  });
+
+  it("strips Chinese filler stopwords before bigram expansion in expandAnyTerms", () => {
+    const terms = expandAnyTerms(["划词翻译为什么会出现闪跳或者宽度塌陷"]);
+    expect(terms).toEqual(expect.arrayContaining(["划词", "翻译", "闪跳", "宽度", "塌陷"]));
+    expect(terms).not.toContain("为什");
+    expect(terms).not.toContain("什么");
+    expect(terms).not.toContain("或者");
+
+    // Stopword-only input still falls back to a non-empty term list.
+    expect(expandAnyTerms(["为什么"]).length).toBeGreaterThan(0);
   });
 });

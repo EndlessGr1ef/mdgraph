@@ -375,31 +375,60 @@ function normalizeQuery(query: string): string {
 
 const HAN_CHAR_RE = /\p{Script=Han}/u;
 const QUERY_SEGMENT_RE = /\p{Script=Han}+|[^\p{Script=Han}]+/gu;
+/** Common Chinese question/function words split out before bigram expansion so filler terms do not drown out keywords. */
+const CJK_STOPWORD_RE =
+  /(?:为什么|怎么样|怎么|如何|为何|怎样|有哪些|有什么|是什么|是不是|能不能|可以吗|会出现|出现|或者|还是|以及|关于|进行|一个|一些|哪些|什么|这个|那个|这里|那里|吗|呢|的|了|是|和|与|及|或)/gu;
 /** Upper bound on expanded OR terms, so a pasted paragraph cannot blow up the query. */
 const MAX_ANY_TERMS = 24;
 
+function expandHanSegment(segment: string): string[] {
+  const pieces = segment.split(CJK_STOPWORD_RE).filter(Boolean);
+  const effective = pieces.length > 0 ? pieces : [segment];
+  const multiChar = effective.filter((piece) => [...piece].length >= 2);
+  const chosen = multiChar.length > 0 ? multiChar : effective;
+  const terms: string[] = [];
+  for (const piece of chosen) {
+    const chars = [...piece];
+    if (chars.length <= 2) {
+      terms.push(piece);
+      continue;
+    }
+    for (let index = 0; index + 1 < chars.length; index += 1) {
+      terms.push(chars[index] + chars[index + 1]);
+    }
+  }
+  return terms;
+}
+
 /**
  * Expand query terms for OR matching. A Chinese question arrives as one long
- * Han run with no spaces, so the whole run has to be broken into bigrams or the
- * OR has nothing granular to match on. Non-CJK segments pass through unchanged.
+ * Han run with no spaces, so filler words are split out and the remaining Han
+ * runs are broken into bigrams. Non-CJK segments pass through unchanged.
  */
 export function expandAnyTerms(tokens: string[]): string[] {
   const out: string[] = [];
+  const fallback: string[] = [];
   for (const token of tokens) {
     for (const [segment] of token.matchAll(QUERY_SEGMENT_RE)) {
       // Punctuation carries no meaning here and would match almost every note.
       if (!/[\p{L}\p{N}]/u.test(segment)) continue;
-      const chars = [...segment];
-      if (!HAN_CHAR_RE.test(segment) || chars.length <= 2) {
+      if (!HAN_CHAR_RE.test(segment)) {
         out.push(segment);
         continue;
       }
-      for (let index = 0; index + 1 < chars.length; index += 1) {
-        out.push(chars[index] + chars[index + 1]);
-      }
+      fallback.push(segment);
+      // Skip standalone filler Han tokens (e.g. "和", "的", "吗") when splitting.
+      const pieces = segment.split(CJK_STOPWORD_RE).filter(Boolean);
+      if (pieces.length === 0) continue;
+      out.push(...expandHanSegment(segment));
     }
   }
-  return [...new Set(out)].slice(0, MAX_ANY_TERMS);
+  const source = out.length > 0 ? out : fallback;
+  const deduped = [...new Set(source)];
+  // Drop stray 1-char Han fragments when multi-char terms are available.
+  const hasLonger = deduped.some((term) => !HAN_CHAR_RE.test(term) || [...term].length >= 2);
+  const filtered = hasLonger ? deduped.filter((term) => !HAN_CHAR_RE.test(term) || [...term].length >= 2) : deduped;
+  return filtered.slice(0, MAX_ANY_TERMS);
 }
 
 function escapeLike(value: string): string {
@@ -551,9 +580,22 @@ export function searchNotes(db: DatabaseHandle, query: string, options: SearchOp
 
   const run = (ftsQuery: string) => db.prepare(sql).all(ftsQuery, ...params, limit) as SearchRow[];
 
+  // Quote individual non-operator terms in "all" mode so hyphens (e.g.
+  // "select-ai") are matched literally instead of parsed as FTS5 NOT.
+  const buildAllFtsQuery = (raw: string): string => {
+    if (raw.includes('"') || raw.includes("(") || raw.includes(")")) return raw;
+    const parts = raw.split(/\s+/).filter(Boolean);
+    return parts
+      .map((part, index) => {
+        const isInfixOp = index > 0 && index < parts.length - 1 && FTS_BOOLEAN_OPS.has(part);
+        return isInfixOp ? part : escapeFtsQuery(part);
+      })
+      .join(" ");
+  };
+
   // FTS5 ANDs space-separated terms implicitly, so a long question matches
   // nothing. "any" ORs the escaped terms and lets bm25 reward multi-term hits.
-  const ftsQuery = anyMatch ? terms.map(escapeFtsQuery).join(" OR ") : normalized;
+  const ftsQuery = anyMatch ? terms.map(escapeFtsQuery).join(" OR ") : buildAllFtsQuery(normalized);
 
   let rows;
   try {
@@ -841,19 +883,38 @@ export function getGraphSummary(
     | undefined;
   if (!note) return undefined;
 
-  const linkRows = db.prepare("SELECT target FROM links WHERE source_note_id = ?").all(id) as { target: string }[];
+  const linkRows = db.prepare(`
+    SELECT l.target, l.target_note_id, l.target_status, n.title AS target_title
+    FROM links l
+    LEFT JOIN notes n ON n.id = l.target_note_id AND n.status != 'deleted'
+    WHERE l.source_note_id = ?
+  `).all(id) as Array<{
+    target: string;
+    target_note_id: string | null;
+    target_status: string;
+    target_title: string | null;
+  }>;
 
   let outlinksCount = 0;
   let brokenCount = 0;
   const outlinksPreview: { id: string; title: string }[] = [];
 
-  for (const { target } of linkRows) {
+  for (const row of linkRows) {
     outlinksCount++;
-    const result = resolveLinkTarget(db, target, note.path);
-    if (result.status === "resolved" && outlinksPreview.length < 3) {
-      outlinksPreview.push({ id: result.id, title: result.title });
-    } else if (result.status === "broken") {
+    if (row.target_status === "resolved" && row.target_note_id && row.target_title) {
+      if (outlinksPreview.length < 3) {
+        outlinksPreview.push({ id: row.target_note_id, title: row.target_title });
+      }
+    } else if (row.target_status === "broken") {
       brokenCount++;
+    } else if (row.target_status === "unresolved") {
+      // Fallback if links were inserted without a following resolveAllEdges pass.
+      const result = resolveLinkTarget(db, row.target, note.path);
+      if (result.status === "resolved" && outlinksPreview.length < 3) {
+        outlinksPreview.push({ id: result.id, title: result.title });
+      } else if (result.status === "broken") {
+        brokenCount++;
+      }
     }
     // ambiguous links count as outlinks but don't appear in preview
   }
